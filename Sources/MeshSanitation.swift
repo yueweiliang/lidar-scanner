@@ -29,10 +29,16 @@ extension MeshData {
         var remap = [UInt32](); remap.reserveCapacity(count)
         for i in 0..<count {
             let p = point(i), key = VertexKey(p)
-            if let id = map[key] { remap.append(id) }
+            if let id = map[key] {
+                remap.append(id)
+                if colors != nil, color(at:i)[3] > unique.color(at:Int(id))[3] {
+                    unique.colors?.replaceSubrange(Int(id)*4..<(Int(id)*4+4), with:color(at:i))
+                }
+            }
             else {
                 let id = UInt32(unique.count)
                 map[key] = id; remap.append(id)
+                if colors != nil { unique.appendColor(color(at:i), previousCount:unique.count) }
                 unique.points.append(contentsOf: [p.x,p.y,p.z])
             }
         }
@@ -52,6 +58,7 @@ extension MeshData {
                 else {
                     let id = UInt32(result.count), p = unique.point(Int(old))
                     compact[old] = id
+                    if unique.colors != nil { result.appendColor(unique.color(at:Int(old)), previousCount:result.count) }
                     result.points.append(contentsOf: [p.x,p.y,p.z])
                     result.faces.append(id)
                 }

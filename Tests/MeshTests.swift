@@ -104,6 +104,25 @@ final class MeshTests: XCTestCase {
         let invalid = MeshCropBox(lower: SIMD3<Float>(1,1,1), upper: .zero)
         XCTAssertThrowsError(try invalid.clip(mesh))
     }
+    func testColorArchiveAndCrop() throws {
+        var mesh = triangle()
+        mesh.colors = [255,0,0,2, 0,255,0,3, 0,0,255,4]
+        XCTAssertEqual(mesh.colorCoverage, 1)
+        let data = try MeshArchive.encode(mesh)
+        XCTAssertEqual(data[6], 2)
+        XCTAssertEqual(try MeshArchive.decode(data).colors, mesh.colors)
+        XCTAssertEqual(mesh.sanitized().colors, mesh.colors)
+        let box = MeshCropBox(lower:.zero,upper:SIMD3<Float>(1,3,0))
+        let cut = try box.clip(mesh)
+        XCTAssertTrue(cut.isValid)
+        XCTAssertEqual(cut.colorCoverage, 1)
+        XCTAssertTrue((0..<cut.count).contains { i in
+            abs(cut.point(i).x-1) < 0.00001 && cut.color(at:i)[0] > 0 && cut.color(at:i)[1] > 0
+        })
+        let missing = MeshColor.rgb(y:128,cb:128,cr:128,fullRange:true,bt709:true)
+        XCTAssertEqual(missing,SIMD3<UInt8>(128,128,128))
+        XCTAssertEqual(MeshColor.blend([100,100,100,1],SIMD3<UInt8>(200,200,200)),[150,150,150,2])
+    }
     func testModelRoundTripAndExports() throws {
         let mesh = triangle()
         let r = try ScanStore.save(mesh, mode: .object)

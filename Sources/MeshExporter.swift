@@ -49,12 +49,16 @@ enum MeshExporter {
         let ply = try Writer(folder.appendingPathComponent("model.ply"))
         let stl = try Writer(folder.appendingPathComponent("model.stl"))
         try obj.append("# LidarStudio / meters\n")
-        try ply.append("ply\nformat ascii 1.0\ncomment units meters\nelement vertex \(mesh.count)\nproperty float x\nproperty float y\nproperty float z\nelement face \(mesh.triangles)\nproperty list uchar int vertex_indices\nend_header\n")
+        try ply.append("ply\nformat ascii 1.0\ncomment units meters\nelement vertex \(mesh.count)\nproperty float x\nproperty float y\nproperty float z\n\(mesh.colors == nil ? "" : "property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar color_samples\n")element face \(mesh.triangles)\nproperty list uchar int vertex_indices\nend_header\n")
         try stl.append(Data(repeating: 0, count: 80))
         try stl.append(word: UInt32(mesh.triangles))
         for i in 0..<mesh.count {
             let p = mesh.point(i), line = "\(p.x) \(p.y) \(p.z)\n"
-            try obj.append("v " + line); try ply.append(line)
+            try obj.append("v " + line)
+            if mesh.colors != nil {
+                let c = mesh.color(at:i)
+                try ply.append("\(p.x) \(p.y) \(p.z) \(c[0]) \(c[1]) \(c[2]) \(c[3])\n")
+            } else { try ply.append(line) }
         }
         for i in stride(from: 0, to: mesh.faces.count, by: 3) {
             let a = mesh.faces[i], b = mesh.faces[i+1], c = mesh.faces[i+2]

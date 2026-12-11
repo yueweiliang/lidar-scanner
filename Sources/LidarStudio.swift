@@ -17,12 +17,25 @@ enum ScanMode: String, CaseIterable, Identifiable {
 struct MeshData: Codable {
     var points: [Float] = []
     var faces: [UInt32] = []
+    var colors: [UInt8]? = nil
+    func color(at i: Int) -> [UInt8] {
+        guard let colors, i >= 0, i < count, colors.count == count*4 else { return MeshColor.missing }
+        return Array(colors[(i*4)..<(i*4+4)])
+    }
+    var colorCoverage: Double {
+        guard let colors, count > 0, colors.count == count*4 else { return 0 }
+        return Double(stride(from: 3, to: colors.count, by: 4).reduce(0) { $0 + (colors[$1] > 0 ? 1 : 0) }) / Double(count)
+    }
+    mutating func appendColor(_ color: [UInt8], previousCount: Int) {
+        if colors == nil { colors = Array(repeating: MeshColor.missing, count: previousCount).flatMap { $0 } }
+        colors?.append(contentsOf: color)
+    }
     var count: Int { points.count / 3 }
     var triangles: Int { faces.count / 3 }
     var isValid: Bool {
         count > 0 && points.count % 3 == 0 && faces.count % 3 == 0 &&
         triangles > 0 && points.allSatisfy { $0.isFinite } &&
-        faces.allSatisfy { Int($0) < count }
+        faces.allSatisfy { Int($0) < count } && (colors == nil || colors?.count == count*4)
     }
     var surfaceArea: Double {
         var sum = 0.0
@@ -63,11 +76,20 @@ struct MeshData: Codable {
             }
             sources.append(SCNGeometrySource(normals: vectors))
         }
+        if !wire, let colors, colors.count == count*4 {
+            var rgba = colors
+            for i in stride(from: 3, to: rgba.count, by: 4) { rgba[i] = 255 }
+            var floats = rgba.map { Float($0)/255 }
+            let bytes = floats.withUnsafeBytes { Data($0) }
+            sources.append(SCNGeometrySource(data: bytes, semantic: .color, vectorCount: count,
+                                             usesFloatComponents: true, componentsPerVector: 4,
+                                             bytesPerComponent: 4, dataOffset: 0, dataStride: 16))
+        }
         let g = SCNGeometry(sources: sources,
             elements: [SCNGeometryElement(data: data, primitiveType: .triangles,
             primitiveCount: triangles, bytesPerIndex: 4)])
         let material = SCNMaterial()
-        material.diffuse.contents = wire ? UIColor.systemTeal : UIColor(red: 0.42, green: 0.76, blue: 0.79, alpha: 1)
+        material.diffuse.contents = wire ? UIColor.systemTeal : (colors != nil ? UIColor.white : UIColor(red: 0.42, green: 0.76, blue: 0.79, alpha: 1))
         material.isDoubleSided = true
         material.lightingModel = wire ? .constant : .lambert
         material.fillMode = wire ? .lines : .fill
@@ -107,6 +129,9 @@ struct MeshData: Codable {
     mutating func append(_ other: MeshData, center: SIMD3<Float>?, radius: Float) {
         guard let center else {
             let base = UInt32(count)
+            if colors != nil || other.colors != nil {
+                for i in 0..<other.count { appendColor(other.color(at:i), previousCount:Int(base)) }
+            }
             points += other.points
             faces += other.faces.map { $0 + base }
             return
@@ -120,6 +145,7 @@ struct MeshData: Codable {
                 else {
                     let n = UInt32(count), p = other.point(Int(old))
                     remap[old] = n
+                    if colors != nil || other.colors != nil { appendColor(other.color(at:Int(old)), previousCount:count) }
                     points += [p.x, p.y, p.z]
                     faces.append(n)
                 }
@@ -223,6 +249,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         lastMeshUpdate.removeAll(); hasDraft = false; canResume = false; tracking = "初始化追踪"
         let config = ARWorldTrackingConfiguration()
         config.sceneReconstruction = .mesh
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { config.frameSemantics.insert(.sceneDepth) }
         config.planeDetection = [.horizontal, .vertical]
         view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
         running = true
@@ -306,13 +333,16 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     func sessionWasInterrupted(_ session: ARSession) { stop(); status = "扫描中断，请重新开始" }
     private func ingest(_ anchors: [ARAnchor]) {
         guard running else { return }
+        let sessionFrame = view.session.currentFrame
         for a in anchors {
             guard let mesh = a as? ARMeshAnchor else { continue }
             let now = Date()
             if let last = lastMeshUpdate[a.identifier], now.timeIntervalSince(last) < 0.30 { continue }
             lastMeshUpdate[a.identifier] = now
-            let data = MeshData.read(mesh)
+            var data = MeshData.read(mesh)
             guard data.isValid else { continue }
+            if let frame = sessionFrame { MeshColor.capture(&data, frame: frame, previous: meshes[a.identifier]) }
+            if data.colors == nil, let old = meshes[a.identifier], old.count == data.count, old.points == data.points { data.colors = old.colors }
             meshes[a.identifier] = data
             let node = nodes[a.identifier] ?? SCNNode()
             node.geometry = data.geometry(wire: true)
@@ -603,6 +633,10 @@ struct ModelPage: View {
                         ShareLink(item: record.folder.appendingPathComponent("model.stl")) { Label("STL", systemImage: "square.and.arrow.up") }
                     }
                 }.buttonStyle(.borderedProminent).tint(.mint)
+                if mesh.colors != nil {
+                    Text("真实顶点颜色覆盖率：\(Int(mesh.colorCoverage*100))% · PLY 支持颜色")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
                 Text("OBJ / PLY：米；STL：毫米").font(.caption2).foregroundStyle(.secondary)
             } else if failed { ContentUnavailableView("模型读取失败", systemImage: "exclamationmark.triangle") }
             else { ProgressView("加载模型…").frame(maxHeight: .infinity) }

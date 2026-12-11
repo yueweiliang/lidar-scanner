@@ -29,18 +29,22 @@ struct MeshCropBox {
         func inside(_ p: SIMD3<Float>) -> Bool {
             (0..<3).allSatisfy { p[$0] >= lower[$0] && p[$0] <= upper[$0] }
         }
-        func plane(_ poly: [SIMD3<Float>], axis: Int, limit: Float, keepAbove: Bool) -> [SIMD3<Float>] {
+        struct Vertex {
+            var p: SIMD3<Float>
+            var color: [UInt8]
+        }
+        func plane(_ poly: [Vertex], axis: Int, limit: Float, keepAbove: Bool) -> [Vertex] {
             guard var a = poly.last else { return [] }
-            var result = [SIMD3<Float>]()
+            var result = [Vertex]()
             func dist(_ p: SIMD3<Float>) -> Float { keepAbove ? p[axis]-limit : limit-p[axis] }
-            var da = dist(a)
+            var da = dist(a.p)
             for b in poly {
-                let db = dist(b)
+                let db = dist(b.p)
                 if (da >= 0) != (db >= 0) {
                     let f = da / (da-db)
-                    var p = a + (b-a)*f
+                    var p = a.p + (b.p-a.p)*f
                     p[axis] = limit
-                    result.append(p)
+                    result.append(Vertex(p:p,color:MeshColor.interpolate(a.color,b.color,f)))
                 }
                 if db >= 0 { result.append(b) }
                 a = b; da = db
@@ -50,8 +54,8 @@ struct MeshCropBox {
         for i in stride(from: 0, to: mesh.faces.count, by: 3) {
             if i % 3072 == 0 { try Task.checkCancellation() }
             let a = mesh.point(Int(mesh.faces[i])), b = mesh.point(Int(mesh.faces[i+1])), c = mesh.point(Int(mesh.faces[i+2]))
-            var poly = [a,b,c]
-            if !poly.allSatisfy(inside) {
+            var poly = [Vertex(p:a,color:mesh.color(at:Int(mesh.faces[i]))), Vertex(p:b,color:mesh.color(at:Int(mesh.faces[i+1]))), Vertex(p:c,color:mesh.color(at:Int(mesh.faces[i+2])))]
+            if !poly.allSatisfy({ inside($0.p) }) {
                 if (0..<3).contains(where: { axis in
                     max(a[axis], max(b[axis],c[axis])) < lower[axis] ||
                     min(a[axis], min(b[axis],c[axis])) > upper[axis]
@@ -65,12 +69,15 @@ struct MeshCropBox {
             guard poly.count >= 3 else { continue }
             for j in 1..<(poly.count-1) {
                 let p = poly[0], q = poly[j], r = poly[j+1]
-                let area2 = simd_length(simd_cross(q-p,r-p))
+                let area2 = simd_length(simd_cross(q.p-p.p,r.p-p.p))
                 guard area2.isFinite, area2 > 1e-10 else { continue }
                 guard out.count <= MeshArchive.maxVertices-3,
                       out.faces.count <= MeshArchive.maxIndices-3 else { throw CropError.tooLarge }
                 let base = UInt32(out.count)
-                for v in [p,q,r] { out.points += [v.x,v.y,v.z] }
+                for v in [p,q,r] {
+                    if mesh.colors != nil { out.appendColor(v.color, previousCount:out.count) }
+                    out.points += [v.p.x,v.p.y,v.p.z]
+                }
                 out.faces += [base,base+1,base+2]
             }
         }
