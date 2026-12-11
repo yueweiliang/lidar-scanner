@@ -439,6 +439,7 @@ struct RootView: View {
         TabView {
             ScanPage(scanner: scanner).tabItem { Label("扫描", systemImage: "viewfinder") }
             LibraryPage(scanner: scanner).tabItem { Label("模型库", systemImage: "square.stack.3d.up") }
+            RoomLibraryPage(meshScanner: scanner).tabItem { Label("房间", systemImage: "house") }
         }.tint(.mint)
         .onChange(of: scenePhase) { _, phase in
             if phase == .background && (scanner.running || scanner.canResume) { scanner.stop(); scanner.status = "已暂停；返回后可保存当前成果" }
