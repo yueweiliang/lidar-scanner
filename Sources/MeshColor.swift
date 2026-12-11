@@ -9,14 +9,26 @@ enum MeshColor {
     static let missing: [UInt8] = [107, 194, 201, 0]
     static func blend(_ old: [UInt8], _ rgb: SIMD3<UInt8>) -> [UInt8] {
         let weight = min(7, Int(old[3]))
-        return (0..<3).map { UInt8((Int(old[$0])*weight + Int(rgb[$0]))/(weight+1)) } + [UInt8(weight+1)]
+        var result = [UInt8]()
+        for i in 0..<3 {
+            let total = Int(old[i]) * weight + Int(rgb[i])
+            result.append(UInt8(total / (weight+1)))
+        }
+        result.append(UInt8(weight+1))
+        return result
     }
     static func interpolate(_ a: [UInt8], _ b: [UInt8], _ f: Float) -> [UInt8] {
         if f <= 0 { return a }; if f >= 1 { return b }
         guard a[3] > 0, b[3] > 0 else { return missing }
-        return (0..<3).map { i in
-            UInt8(clamping: Int((Float(a[i]) + (Float(b[i])-Float(a[i]))*f).rounded()))
-        } + [min(a[3], b[3])]
+        var result = [UInt8]()
+        for i in 0..<3 {
+            let from = Float(a[i])
+            let to = Float(b[i])
+            let value = from + (to-from)*f
+            result.append(UInt8(clamping: Int(value.rounded())))
+        }
+        result.append(min(a[3], b[3]))
+        return result
     }
     static func rgb(y: UInt8, cb: UInt8, cr: UInt8, fullRange: Bool, bt709: Bool) -> SIMD3<UInt8> {
         let yy = fullRange ? Float(y) : (Float(y)-16)*255/219

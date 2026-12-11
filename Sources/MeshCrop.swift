@@ -53,13 +53,27 @@ struct MeshCropBox {
         }
         for i in stride(from: 0, to: mesh.faces.count, by: 3) {
             if i % 3072 == 0 { try Task.checkCancellation() }
-            let a = mesh.point(Int(mesh.faces[i])), b = mesh.point(Int(mesh.faces[i+1])), c = mesh.point(Int(mesh.faces[i+2]))
-            var poly = [Vertex(p:a,color:mesh.color(at:Int(mesh.faces[i]))), Vertex(p:b,color:mesh.color(at:Int(mesh.faces[i+1]))), Vertex(p:c,color:mesh.color(at:Int(mesh.faces[i+2])))]
+            let ia = Int(mesh.faces[i])
+            let ib = Int(mesh.faces[i+1])
+            let ic = Int(mesh.faces[i+2])
+            let a = mesh.point(ia)
+            let b = mesh.point(ib)
+            let c = mesh.point(ic)
+            let va = Vertex(p: a, color: mesh.color(at: ia))
+            let vb = Vertex(p: b, color: mesh.color(at: ib))
+            let vc = Vertex(p: c, color: mesh.color(at: ic))
+            var poly = [va, vb, vc]
             if !poly.allSatisfy({ inside($0.p) }) {
-                if (0..<3).contains(where: { axis in
-                    max(a[axis], max(b[axis],c[axis])) < lower[axis] ||
-                    min(a[axis], min(b[axis],c[axis])) > upper[axis]
-                }) { continue }
+                let triangleMin: SIMD3<Float> = simd_min(a, simd_min(b, c))
+                let triangleMax: SIMD3<Float> = simd_max(a, simd_max(b, c))
+                var outside = false
+                for axis in 0..<3 {
+                    if triangleMax[axis] < lower[axis] || triangleMin[axis] > upper[axis] {
+                        outside = true
+                        break
+                    }
+                }
+                if outside { continue }
                 for axis in 0..<3 {
                     poly = plane(poly, axis: axis, limit: lower[axis], keepAbove: true)
                     poly = plane(poly, axis: axis, limit: upper[axis], keepAbove: false)
@@ -69,7 +83,9 @@ struct MeshCropBox {
             guard poly.count >= 3 else { continue }
             for j in 1..<(poly.count-1) {
                 let p = poly[0], q = poly[j], r = poly[j+1]
-                let area2 = simd_length(simd_cross(q.p-p.p,r.p-p.p))
+                let edge1: SIMD3<Float> = q.p - p.p
+                let edge2: SIMD3<Float> = r.p - p.p
+                let area2 = simd_length(simd_cross(edge1, edge2))
                 guard area2.isFinite, area2 > 1e-10 else { continue }
                 guard out.count <= MeshArchive.maxVertices-3,
                       out.faces.count <= MeshArchive.maxIndices-3 else { throw CropError.tooLarge }
