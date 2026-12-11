@@ -612,6 +612,9 @@ struct ModelPage: View {
     @State private var wire = false
     @State private var resetID = UUID()
     @State private var surfaceArea = 0.0
+    @State private var usdzReady = false
+    @State private var exportingUSDZ = false
+    @State private var exportError: String?
     var body: some View {
         VStack(spacing: 16) {
             if let mesh {
@@ -637,11 +640,35 @@ struct ModelPage: View {
                     Text("真实顶点颜色覆盖率：\(Int(mesh.colorCoverage*100))% · PLY 支持颜色")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
-                Text("OBJ / PLY：米；STL：毫米").font(.caption2).foregroundStyle(.secondary)
+                if usdzReady {
+                    ShareLink(item: record.folder.appendingPathComponent("model.usdz")) {
+                        Label("USDZ 导出", systemImage: "square.and.arrow.up")
+                    }.buttonStyle(.bordered).tint(.mint)
+                } else if exportingUSDZ {
+                    ProgressView("正在生成 USDZ…")
+                } else {
+                    Button("生成 USDZ") {
+                        exportingUSDZ = true
+                        let url = record.folder.appendingPathComponent("model.usdz")
+                        Task {
+                            defer { exportingUSDZ = false }
+                            do {
+                                try await Task.detached(priority:.userInitiated) { try USDZExporter.write(mesh,to:url) }.value
+                                usdzReady = true
+                            } catch { exportError = error.localizedDescription }
+                        }
+                    }.buttonStyle(.bordered).tint(.mint)
+                }
+                Text("OBJ / PLY / USDZ：米；STL：毫米").font(.caption2).foregroundStyle(.secondary)
             } else if failed { ContentUnavailableView("模型读取失败", systemImage: "exclamationmark.triangle") }
             else { ProgressView("加载模型…").frame(maxHeight: .infinity) }
         }.padding(16).navigationTitle(record.name).navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(exportingUSDZ)
+        .alert("导出失败", isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
+            Button("确定") { exportError = nil }
+        } message: { Text(exportError ?? "") }
         .task {
+            usdzReady = FileManager.default.fileExists(atPath:record.folder.appendingPathComponent("model.usdz").path)
             let folder = record.folder
             let data = await Task.detached(priority: .userInitiated) { () -> MeshData? in
                 try? MeshArchive.read(folder: folder)

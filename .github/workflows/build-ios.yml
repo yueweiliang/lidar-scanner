@@ -1,7 +1,7 @@
 name: Build iOS IPA
 on:
   push:
-    branches: [main]
+    branches: [main, 'feature/roomplan']
   workflow_dispatch:
 concurrency:
   group: ios-build-${{ github.ref }}

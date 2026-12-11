@@ -123,6 +123,23 @@ final class MeshTests: XCTestCase {
         XCTAssertEqual(missing,SIMD3<UInt8>(128,128,128))
         XCTAssertEqual(MeshColor.blend([100,100,100,1],SIMD3<UInt8>(200,200,200)),[150,150,150,2])
     }
+    func testUSDZPackageAlignmentAndGeometry() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".usdz")
+        defer { try? FileManager.default.removeItem(at:url) }
+        try USDZExporter.write(triangle(),to:url)
+        let data = try Data(contentsOf:url)
+        func word16(_ i:Int) -> Int { Int(data[i]) | Int(data[i+1]) << 8 }
+        func word32(_ i:Int) -> Int { word16(i) | word16(i+2) << 16 }
+        XCTAssertEqual(word32(0),0x04034b50)
+        XCTAssertEqual(word16(8),0)
+        let start = 30+word16(26)+word16(28), size = word32(18)
+        XCTAssertEqual(start%64,0)
+        let layer = try XCTUnwrap(String(data:data[start..<start+size],encoding:.utf8))
+        XCTAssertTrue(layer.contains("metersPerUnit = 1"))
+        XCTAssertTrue(layer.contains("int[] faceVertexIndices = [0,1,2]"))
+        XCTAssertEqual(word32(start+size),0x02014b50)
+        XCTAssertEqual(word32(data.count-22),0x06054b50)
+    }
     func testModelRoundTripAndExports() throws {
         let mesh = triangle()
         let r = try ScanStore.save(mesh, mode: .object)
