@@ -8,14 +8,14 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: |
           xcodebuild -version
           xcodebuild -showsdks
-          brew install xcodegen
+          command -v xcodegen || brew install xcodegen
           xcodegen generate
       - name: Build unsigned device app
         shell: bash
@@ -39,4 +39,17 @@ jobs:
         with:
           name: xcode-build-log
           path: build.log
+          if-no-files-found: ignore
+      - name: Test model logic on iPhone simulator
+        shell: bash
+        run: |
+          set -o pipefail
+          DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; ds=[d for xs in json.load(sys.stdin)["devices"].values() for d in xs if d["name"].startswith("iPhone")]; print(next((d["udid"] for d in ds if d["name"]=="iPhone 16 Pro"), ds[0]["udid"] if ds else ""))')
+          test -n "$DEVICE_ID"
+          xcodebuild -project LidarStudio.xcodeproj -scheme LidarStudio -configuration Debug -destination "platform=iOS Simulator,id=$DEVICE_ID" -derivedDataPath test-build -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test | tee test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: simulator-test-log
+          path: test.log
           if-no-files-found: ignore
