@@ -164,36 +164,7 @@ enum ScanStore {
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         do {
             try MeshArchive.encode(mesh).write(to: staging.appendingPathComponent("mesh.ldm"), options: .atomic)
-            var obj = "# LidarStudio / meters\n"
-            var ply = "ply\nformat ascii 1.0\ncomment units meters\nelement vertex \(mesh.count)\nproperty float x\nproperty float y\nproperty float z\nelement face \(mesh.triangles)\nproperty list uchar int vertex_indices\nend_header\n"
-            for i in 0..<mesh.count {
-                let p = mesh.point(i)
-                let line = "\(p.x) \(p.y) \(p.z)\n"
-                obj += "v " + line; ply += line
-            }
-            for i in stride(from: 0, to: mesh.faces.count, by: 3) {
-                let a = mesh.faces[i], b = mesh.faces[i+1], c = mesh.faces[i+2]
-                obj += "f \(a+1) \(b+1) \(c+1)\n"
-                ply += "3 \(a) \(b) \(c)\n"
-            }
-            try obj.write(to: staging.appendingPathComponent("model.obj"), atomically: true, encoding: .utf8)
-            try ply.write(to: staging.appendingPathComponent("model.ply"), atomically: true, encoding: .utf8)
-            // Binary STL stores coordinates in millimeters; STL has no built-in unit metadata.
-            var stl = Data(repeating: 0, count: 80)
-            func addUInt(_ n: UInt32) {
-                var le = n.littleEndian
-                withUnsafeBytes(of: &le) { stl.append(contentsOf: $0) }
-            }
-            func addFloat(_ n: Float) { addUInt(n.bitPattern) }
-            addUInt(UInt32(mesh.triangles))
-            for i in stride(from: 0, to: mesh.faces.count, by: 3) {
-                let a = mesh.point(Int(mesh.faces[i])), b = mesh.point(Int(mesh.faces[i+1])), c = mesh.point(Int(mesh.faces[i+2]))
-                let cross = simd_cross(b-a,c-a)
-                let n = simd_length(cross) > 0.000001 ? simd_normalize(cross) : SIMD3<Float>.zero
-                for value in [n.x,n.y,n.z,a.x*1000,a.y*1000,a.z*1000,b.x*1000,b.y*1000,b.z*1000,c.x*1000,c.y*1000,c.z*1000] { addFloat(value) }
-                stl.append(contentsOf: [UInt8(0), UInt8(0)])
-            }
-            try stl.write(to: staging.appendingPathComponent("model.stl"), options: .atomic)
+            try MeshExporter.write(mesh, to: staging)
             try JSONEncoder().encode(record).write(to: staging.appendingPathComponent("record.json"), options: .atomic)
             try fm.moveItem(at: staging, to: record.folder)
             return record
@@ -203,6 +174,7 @@ enum ScanStore {
 
 final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     @Published var running = false
+    @Published private(set) var canResume = false
     @Published var saving = false
     @Published var mode: ScanMode = .room
     @Published var radius: Float = 0.75
@@ -237,7 +209,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
     }
     func start() {
-        guard !running, !saving else { return }
+        guard !running, !saving, !hasDraft else { return }
         guard ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) else { error = "当前设备不支持 LiDAR 三维重建。"; return }
         if AVCaptureDevice.authorizationStatus(for: .video) == .denied || AVCaptureDevice.authorizationStatus(for: .video) == .restricted {
             error = "请在设置中允许摄像头权限。"; return
@@ -248,7 +220,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         target = nil; hasTarget = false; measuring = false; measureStart = nil; measurement = ""
         vertices = 0; triangles = 0
         areaPoints.removeAll(); areaPointCount = 0; areaMeasuring = false
-        lastMeshUpdate.removeAll(); hasDraft = false; tracking = "初始化追踪"
+        lastMeshUpdate.removeAll(); hasDraft = false; canResume = false; tracking = "初始化追踪"
         let config = ARWorldTrackingConfiguration()
         config.sceneReconstruction = .mesh
         config.planeDetection = [.horizontal, .vertical]
@@ -260,6 +232,24 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     func stop() {
         view.session.pause()
         running = false
+        canResume = false
+    }
+    func pause() {
+        guard running, hasDraft, !saving else { return }
+        stop()
+        canResume = true
+        status = "已手动暂停；可继续扫描或保存"
+    }
+    func resume() {
+        guard canResume, hasDraft, !running, !saving else { return }
+        guard let config = view.session.configuration else {
+            canResume = false; status = "无法恢复定位；请保存已有网格"; return
+        }
+        canResume = false
+        tracking = "正在恢复追踪"
+        running = true
+        view.session.run(config, options: [])
+        status = "保持在原扫描区域，等待追踪恢复"
     }
     func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
         switch camera.trackingState {
@@ -308,7 +298,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) { ingest(anchors) }
     func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
         guard running else { return }
-        for a in anchors { meshes.removeValue(forKey: a.identifier); nodes.removeValue(forKey: a.identifier)?.removeFromParentNode() }
+        for a in anchors { lastMeshUpdate.removeValue(forKey: a.identifier); meshes.removeValue(forKey: a.identifier); nodes.removeValue(forKey: a.identifier)?.removeFromParentNode() }
     }
     func session(_ session: ARSession, didFailWithError error: Error) {
         stop(); self.error = error.localizedDescription
@@ -394,11 +384,12 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         guard hasDraft, !saving else { return }
         if mode == .object && target == nil { error = "先点击物体表面确定裁剪中心。"; return }
         guard !meshes.isEmpty else { error = "尚未采集到网格，请继续移动手机。"; return }
-        let chunks = Array(meshes.values), center = mode == .object ? target : nil, r = radius, m = mode
+        let chunks = meshes.keys.sorted { $0.uuidString < $1.uuidString }.compactMap { meshes[$0] }, center = mode == .object ? target : nil, r = radius, m = mode
         stop(); saving = true; status = "正在保存模型…"
         DispatchQueue.global(qos: .userInitiated).async {
             var all = MeshData()
             for chunk in chunks { all.append(chunk, center: center, radius: r) }
+            all = all.sanitized()
             do {
                 guard all.triangles > 0 else { throw NSError(domain: "LidarStudio", code: 1, userInfo: [NSLocalizedDescriptionKey:"裁剪范围内没有网格，请扩大半径后重新扫描。"]) }
                 _ = try ScanStore.save(all, mode: m)
@@ -450,7 +441,7 @@ struct RootView: View {
             LibraryPage(scanner: scanner).tabItem { Label("模型库", systemImage: "square.stack.3d.up") }
         }.tint(.mint)
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background && scanner.running { scanner.stop(); scanner.status = "已暂停；返回后可保存当前成果" }
+            if phase == .background && (scanner.running || scanner.canResume) { scanner.stop(); scanner.status = "已暂停；返回后可保存当前成果" }
         }
         .alert("空间扫描", isPresented: Binding(get: { scanner.error != nil }, set: { if !$0 { scanner.error = nil } })) {
             Button("知道了", role: .cancel) { scanner.error = nil }
@@ -459,6 +450,7 @@ struct RootView: View {
 }
 struct ScanPage: View {
     @ObservedObject var scanner: Scanner
+    @State private var confirmDiscard = false
     var body: some View {
         VStack(spacing: 14) {
             HStack {
@@ -514,7 +506,9 @@ struct ScanPage: View {
             Text(scanner.status).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).lineLimit(2).padding(.horizontal)
             HStack(spacing: 12) {
                 if scanner.hasDraft && !scanner.saving {
-                    Button("放弃") { scanner.discard() }.buttonStyle(.bordered).tint(.secondary)
+                    Button("放弃") { confirmDiscard = true }.buttonStyle(.bordered).tint(.secondary)
+                    if scanner.running { Button("暂停") { scanner.pause() }.buttonStyle(.bordered) }
+                    else if scanner.canResume { Button("继续") { scanner.resume() }.buttonStyle(.bordered) }
                     Button { scanner.save() } label: { Label("完成并保存", systemImage: "checkmark.circle.fill").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).tint(.mint)
                 } else {
                     Button { scanner.start() } label: {
@@ -523,7 +517,11 @@ struct ScanPage: View {
                 }
             }.controlSize(.large).padding(.horizontal, 18).padding(.bottom, 8)
         }.padding(.top, 10).background(Color(red: 0.045, green: 0.065, blue: 0.09))
-        .onDisappear { if scanner.running { scanner.stop(); scanner.status = "切换页面，扫描已暂停；可返回保存" } }
+        .confirmationDialog("放弃当前未保存的扫描？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("确认放弃", role: .destructive) { scanner.discard() }
+            Button("取消", role: .cancel) {}
+        }
+        .onDisappear { if scanner.running || scanner.canResume { scanner.stop(); scanner.status = "切换页面，扫描已暂停；可返回保存" } }
     }
 }
 struct LibraryPage: View {
@@ -554,7 +552,10 @@ struct LibraryPage: View {
                     }
                 }.onDelete { indices in
                     let selected = indices.map { visible[$0] }
-                    for r in selected { try? FileManager.default.removeItem(at: r.folder) }
+                    for r in selected {
+                        do { try FileManager.default.removeItem(at: r.folder) }
+                        catch { scanner.error = error.localizedDescription }
+                    }
                     scanner.records = ScanStore.records()
                 }
             }.navigationTitle("模型库").searchable(text: $search, prompt: "搜索模型")

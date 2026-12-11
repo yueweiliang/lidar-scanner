@@ -61,6 +61,30 @@ final class MeshTests: XCTestCase {
         try JSONEncoder().encode(triangle()).write(to: folder.appendingPathComponent("mesh.json"))
         XCTAssertEqual(try MeshArchive.read(folder: folder).faces, triangle().faces)
     }
+    func testSanitizeExactDuplicateAndDegenerateFaces() {
+        let m = MeshData(points: [0,0,0, 2,0,0, 0,3,0, 0,-0.0,0, 99,99,99, 1,0,0],
+                         faces: [0,1,2, 3,2,1, 0,0,1, 0,5,1])
+        let clean = m.sanitized()
+        XCTAssertTrue(clean.isValid)
+        XCTAssertEqual(clean.count, 3)
+        XCTAssertEqual(clean.triangles, 1)
+        XCTAssertEqual(clean.surfaceArea, 3, accuracy: 0.00001)
+        XCTAssertEqual(clean.sanitized().faces, clean.faces)
+        XCTAssertEqual(clean.sanitized().points, clean.points)
+    }
+    func testStreamedExportsLargeMesh() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var mesh = MeshData()
+        for _ in 0..<12000 { mesh.append(triangle(), center: nil, radius: 1) }
+        try MeshExporter.write(mesh, to: folder)
+        let stl = try Data(contentsOf: folder.appendingPathComponent("model.stl"))
+        XCTAssertEqual(stl.count, 84 + 50 * 12000)
+        XCTAssertEqual(Array(stl[80..<84]), [224,46,0,0])
+        let obj = try String(contentsOf: folder.appendingPathComponent("model.obj"), encoding: .utf8)
+        XCTAssertTrue(obj.hasSuffix("f 35998 35999 36000\n"))
+    }
     func testModelRoundTripAndExports() throws {
         let mesh = triangle()
         let r = try ScanStore.save(mesh, mode: .object)
