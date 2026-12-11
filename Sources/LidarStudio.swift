@@ -226,6 +226,10 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     private var markers: [SCNNode] = []
     private var measureStart: SIMD3<Float>?
     private var lastStats = Date.distantPast
+    private let meshQueue = DispatchQueue(label: "studio.mesh.processing", qos: .userInitiated)
+    private var processing = false
+    private var captureGeneration = UUID()
+    private var removedDuringProcessing = Set<UUID>()
     override init() {
         super.init()
         view.scene = SCNScene()
@@ -257,6 +261,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         status = mode == .room ? "缓慢移动手机，覆盖墙面与地面" : "点击待扫描物体，设定裁剪中心"
     }
     func stop() {
+        captureGeneration = UUID()
         view.session.pause()
         running = false
         canResume = false
@@ -321,10 +326,20 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         clearMeasurement(); vertices = 0; triangles = 0; target = nil; hasTarget = false
         status = "已放弃当前扫描"
     }
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard running, !processing, Date().timeIntervalSince(lastStats) >= 0.35 else { return }
+        lastStats = Date()
+        // Oldest anchors first, so large scenes cannot starve later anchors.
+        let ordered = frame.anchors.sorted {
+            (lastMeshUpdate[$0.identifier] ?? .distantPast) < (lastMeshUpdate[$1.identifier] ?? .distantPast)
+        }
+        ingest(ordered)
+    }
     func session(_ session: ARSession, didAdd anchors: [ARAnchor]) { ingest(anchors) }
     func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) { ingest(anchors) }
     func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
         guard running else { return }
+        if processing { for a in anchors { removedDuringProcessing.insert(a.identifier) } }
         for a in anchors { lastMeshUpdate.removeValue(forKey: a.identifier); meshes.removeValue(forKey: a.identifier); nodes.removeValue(forKey: a.identifier)?.removeFromParentNode() }
     }
     func session(_ session: ARSession, didFailWithError error: Error) {
@@ -332,31 +347,58 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     }
     func sessionWasInterrupted(_ session: ARSession) { stop(); status = "扫描中断，请重新开始" }
     private func ingest(_ anchors: [ARAnchor]) {
-        guard running else { return }
-        let sessionFrame = view.session.currentFrame
-        for a in anchors {
-            guard let mesh = a as? ARMeshAnchor else { continue }
-            let now = Date()
-            if let last = lastMeshUpdate[a.identifier], now.timeIntervalSince(last) < 0.30 { continue }
-            lastMeshUpdate[a.identifier] = now
-            var data = MeshData.read(mesh)
-            guard data.isValid else { continue }
-            if let frame = sessionFrame { MeshColor.capture(&data, frame: frame, previous: meshes[a.identifier]) }
-            if data.colors == nil, let old = meshes[a.identifier], old.count == data.count, old.points == data.points { data.colors = old.colors }
-            meshes[a.identifier] = data
-            let node = nodes[a.identifier] ?? SCNNode()
-            node.geometry = data.geometry(wire: true)
-            node.categoryBitMask = 1
-            node.isHidden = !showMesh
-            if nodes[a.identifier] == nil {
-                view.scene.rootNode.addChildNode(node); nodes[a.identifier] = node
-            }
+        guard running, !processing else { return }
+        let now = Date()
+        let selected = anchors.compactMap { $0 as? ARMeshAnchor }.filter { anchor in
+            guard let last = lastMeshUpdate[anchor.identifier] else { return true }
+            return now.timeIntervalSince(last) >= 0.30
         }
-        if Date().timeIntervalSince(lastStats) > 0.35 {
-            lastStats = Date()
-            vertices = meshes.values.reduce(0) { $0 + $1.count }
-            triangles = meshes.values.reduce(0) { $0 + $1.triangles }
-            if triangles > 800_000 { stop(); status = "网格较大，已暂停；请保存当前成果" }
+        guard !selected.isEmpty else { return }
+        // Bound retained ARFrame and anchor buffers to one batch.
+        let batch = Array(selected.prefix(32))
+        let frame = view.session.currentFrame
+        let generation = captureGeneration
+        let previous = batch.reduce(into: [UUID: MeshData]()) { result, anchor in
+            result[anchor.identifier] = meshes[anchor.identifier]
+        }
+        processing = true
+        removedDuringProcessing.removeAll()
+        meshQueue.async {
+            var results = [(UUID, MeshData, SCNGeometry)]()
+            for anchor in batch {
+                autoreleasepool {
+                    var data = MeshData.read(anchor)
+                    guard data.isValid else { return }
+                    let old = previous[anchor.identifier]
+                    if let frame { MeshColor.capture(&data, frame: frame, previous: old) }
+                    if data.colors == nil, let old, old.points == data.points { data.colors = old.colors }
+                    results.append((anchor.identifier, data, data.geometry(wire: true)))
+                }
+            }
+            DispatchQueue.main.async {
+                self.processing = false
+                defer { self.removedDuringProcessing.removeAll() }
+                guard self.running, self.captureGeneration == generation else { return }
+                for (id, data, geometry) in results {
+                    guard !self.removedDuringProcessing.contains(id) else { continue }
+                    self.lastMeshUpdate[id] = now
+                    self.meshes[id] = data
+                    let node = self.nodes[id] ?? SCNNode()
+                    node.geometry = geometry
+                    node.categoryBitMask = 1
+                    node.isHidden = !self.showMesh
+                    if self.nodes[id] == nil {
+                        self.view.scene.rootNode.addChildNode(node)
+                        self.nodes[id] = node
+                    }
+                }
+                self.vertices = self.meshes.values.reduce(0) { $0 + $1.count }
+                self.triangles = self.meshes.values.reduce(0) { $0 + $1.triangles }
+                if self.triangles > 800_000 {
+                    self.stop()
+                    self.status = "网格较大，已暂停；请保存当前成果"
+                }
+            }
         }
     }
     private func worldPoint(_ p: CGPoint) -> SIMD3<Float>? {
