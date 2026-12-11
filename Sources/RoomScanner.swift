@@ -62,6 +62,11 @@ final class RoomScanner: NSObject, ObservableObject, RoomCaptureViewDelegate {
     private(set) var captureView: RoomCaptureView?
     private var generation = UUID()
 
+    override init() { super.init() }
+    // The live camera/session coordinator is deliberately not restorable via NSCoder.
+    required init?(coder: NSCoder) { return nil }
+    func encode(with coder: NSCoder) {}
+
     func attach(_ view: RoomCaptureView) {
         captureView = view; view.delegate = self
     }
