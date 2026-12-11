@@ -1,0 +1,42 @@
+name: Build iOS IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+          brew install xcodegen
+          xcodegen generate
+      - name: Build unsigned device app
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild -project LidarStudio.xcodeproj -scheme LidarStudio -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build | tee build.log
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/LidarStudio.app Payload/
+          /usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' Payload/LidarStudio.app/Info.plist
+          test -f Payload/LidarStudio.app/LidarStudio
+          zip -qr LidarStudio-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LidarStudio-iPhone
+          path: LidarStudio-unsigned.ipa
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xcode-build-log
+          path: build.log
+          if-no-files-found: ignore
