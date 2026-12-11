@@ -196,7 +196,8 @@ enum ScanStore {
         let record = ScanRecord(id: id, name: name ?? ((mode == .room ? "空间" : "物体") + " · " + Date().formatted(date: .abbreviated, time: .shortened)), date: Date(), mode: mode == .room ? .room : .object, vertices: mesh.count, triangles: mesh.triangles)
         let fm = FileManager.default
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
-        let staging = base.appendingPathComponent(".staging-" + record.id.uuidString, isDirectory: true)
+        // A recovered draft reuses its original ID. Never reuse an interrupted staging directory.
+        let staging = base.appendingPathComponent(".staging-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         do {
             try MeshArchive.encode(mesh).write(to: staging.appendingPathComponent("mesh.ldm"), options: .atomic)

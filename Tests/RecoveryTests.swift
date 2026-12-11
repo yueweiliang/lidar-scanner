@@ -88,4 +88,33 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), original)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["model.stl"])
     }
+
+    func testWeldingKeepsBestColorAndOriginalTriangleOrder() throws {
+        var mesh = sample.chunks[0]
+        mesh.points += [0,-0.0,0, 2,2,2]
+        mesh.colors?.append(contentsOf: [10,20,30,7, 0,0,0,0])
+        mesh.faces += [3,2,1]
+        let cleaned = mesh.sanitized()
+        XCTAssertEqual(cleaned.count, 3)
+        XCTAssertEqual(cleaned.faces, [0,1,2])
+        XCTAssertEqual(cleaned.color(at: 0), [10,20,30,7])
+        XCTAssertEqual(cleaned.color(at: 1), mesh.color(at: 1))
+        XCTAssertEqual(cleaned.surfaceArea, sample.chunks[0].surfaceArea, accuracy: 0.00001)
+        XCTAssertEqual(cleaned.sanitized().colors, cleaned.colors)
+    }
+
+    func testRecoveredDraftDoesNotReuseInterruptedStagingOrOverwriteModel() throws {
+        let draft = sample
+        let fm = FileManager.default
+        let interrupted = ScanStore.base.appendingPathComponent(".staging-" + draft.id.uuidString)
+        try fm.createDirectory(at: interrupted, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: interrupted) }
+        try Data([1,2,3]).write(to: interrupted.appendingPathComponent("incomplete"))
+        let model = try draft.preview(cropped: true, radius: 0.5)
+        let saved = try ScanStore.save(model, mode: .object, id: draft.id)
+        defer { try? fm.removeItem(at: saved.folder) }
+        XCTAssertFalse(fm.fileExists(atPath: saved.folder.appendingPathComponent("incomplete").path))
+        XCTAssertThrowsError(try ScanStore.save(draft.chunks[1], mode: .room, id: draft.id))
+        XCTAssertEqual(try MeshArchive.read(folder: saved.folder).colors, model.colors)
+    }
 }
