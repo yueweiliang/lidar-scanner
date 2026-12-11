@@ -491,7 +491,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
             target = p; hasTarget = true
             markers.forEach { $0.removeFromParentNode() }; markers.removeAll()
             marker(p, color: .systemTeal)
-            status = "围绕物体缓慢移动，保存时按半径裁剪"
+            status = "围绕物体缓慢移动，预览时可自动提取"
         }
     }
     private func snapshot() -> ScanDraft {
@@ -625,8 +625,20 @@ struct CameraView: UIViewRepresentable {
 struct Preview3D: UIViewRepresentable {
     let mesh: MeshData
     let wire: Bool
+    var onPick: ((SIMD3<Float>) -> Void)? = nil
 
-    final class Coordinator {
+    final class Coordinator: NSObject {
+        var onPick: ((SIMD3<Float>) -> Void)?
+        @objc func tap(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view as? SCNView, let model, let onPick else { return }
+            let point = gesture.location(in: view)
+            let hits = view.hitTest(point, options: [.backFaceCulling: false,
+                                                     .searchMode: SCNHitTestSearchMode.closest.rawValue])
+            guard let hit = hits.first(where: { $0.node === model }) else { return }
+            let p = hit.worldCoordinates
+            onPick(SIMD3<Float>(p.x, p.y, p.z))
+        }
+
         var wire = false
         weak var model: SCNNode?
         var task: Task<Void, Never>?
@@ -647,6 +659,12 @@ struct Preview3D: UIViewRepresentable {
                                      spinner.centerYAnchor.constraint(equalTo: v.centerYAnchor)])
         spinner.startAnimating()
         let coordinator = context.coordinator
+        coordinator.onPick = onPick
+        if onPick != nil {
+            let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.tap(_:)))
+            tap.cancelsTouchesInView = false
+            v.addGestureRecognizer(tap)
+        }
         let source = mesh
         coordinator.wire = wire
         coordinator.task = Task { @MainActor [weak v, weak coordinator] in
@@ -676,6 +694,7 @@ struct Preview3D: UIViewRepresentable {
         return v
     }
     func updateUIView(_ uiView: SCNView, context: Context) {
+        context.coordinator.onPick = onPick
         if context.coordinator.wire != wire {
             context.coordinator.wire = wire
             context.coordinator.applyStyle()
@@ -862,6 +881,7 @@ struct ModelPage: View {
     @State private var coverage = 0
     @State private var exporting: MeshExporter.Format?
     @State private var job: Task<URL, Error>?
+    @State private var extracting = false
     @State private var share: SharedFile?
     @State private var exportError: String?
 
@@ -899,6 +919,10 @@ struct ModelPage: View {
                     Button("重置视角") { resetID = UUID() }
                     NavigationLink("裁剪编辑") { MeshEditorPage(original: mesh, record: record) }
                 }.buttonStyle(.bordered).disabled(exporting != nil)
+                Button { extracting = true } label: {
+                    Label("提取物体并另存", systemImage: "viewfinder")
+                }.disabled(exporting != nil)
+                .sheet(isPresented: $extracting) { SavedObjectReview(original: mesh, record: record) }
                 Text("拖动旋转 · 双指缩放和平移").font(.caption).foregroundStyle(.secondary)
                 Text(String(format: "包围盒  %.2f × %.2f × %.2f m", dimensions.x, dimensions.y, dimensions.z)).font(.subheadline.monospacedDigit())
                 Text(String(format: "网格表面积约 %.2f m²（含全部三角面）", surfaceArea)).font(.caption).foregroundStyle(.secondary)

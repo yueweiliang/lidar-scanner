@@ -3,22 +3,77 @@ import SwiftUI
 struct ScanReview: View {
     @ObservedObject var scanner: Scanner
     let draft: ScanDraft
+    var body: some View {
+        ReviewPanel(draft: draft, copy: false, saving: scanner.saving) { mesh, kind, done in
+            scanner.saveReviewed(mesh, as: kind, completion: done)
+        }
+    }
+}
+
+struct SavedObjectReview: View {
+    let original: MeshData
+    let record: ScanRecord
+    @State private var saving = false
+    var body: some View {
+        let info = ScanDraft.Info(version: 1, id: record.id, mode: .object, center: nil,
+                                  radius: 0.75, date: record.date)
+        let draft = ScanDraft(info: info, chunks: [original])
+        ReviewPanel(draft: draft, copy: true, saving: saving) { mesh, _, done in
+            guard !saving else { return }
+            saving = true
+            let name = String(record.name.prefix(70)) + " · 提取"
+            Task {
+                defer { saving = false }
+                do {
+                    _ = try await Task.detached(priority: .userInitiated) {
+                        try ScanStore.save(mesh, mode: .object, name: name)
+                    }.value
+                    done(nil)
+                } catch { done(error.localizedDescription) }
+            }
+        }
+    }
+}
+
+private struct ReviewPanel: View {
+    enum Mode: String, CaseIterable, Identifiable {
+        case full = "全部", radius = "半径裁剪", object = "自动提取"
+        var id: String { rawValue }
+    }
+    struct Preview {
+        let mesh: MeshData
+        let coverage: Int
+        let report: String
+    }
+    typealias Save = (MeshData, ScanMode, @escaping (String?) -> Void) -> Void
+    let draft: ScanDraft
+    let copy: Bool
+    let saving: Bool
+    let save: Save
     @Environment(\.dismiss) private var dismiss
-    @State private var cropped: Bool
+    @State private var mode: Mode
+    @State private var seed: SIMD3<Float>?
     @State private var radius: Float
-    @State private var result: MeshData?
-    @State private var coverage = 0
+    @State private var removeSupport = true
+    @State private var gap: Float = 0.004
+    @State private var result: Preview?
     @State private var previewError: String?
     @State private var savingError: String?
+    @State private var saved = false
     @State private var request = UUID()
     @State private var editing = false
 
-    init(scanner: Scanner, draft: ScanDraft) {
-        self.scanner = scanner
+    init(draft: ScanDraft, copy: Bool, saving: Bool, save: @escaping Save) {
         self.draft = draft
-        _cropped = State(initialValue: draft.info.center != nil)
+        self.copy = copy
+        self.saving = saving
+        self.save = save
+        _mode = State(initialValue: draft.info.center == nil ? .full : .object)
+        _seed = State(initialValue: draft.info.center)
         _radius = State(initialValue: draft.info.radius)
     }
+
+    private var canPick: Bool { draft.info.mode == .object && mode == .full }
 
     private func recalculate() {
         result = nil
@@ -26,73 +81,146 @@ struct ScanReview: View {
         request = UUID()
     }
 
+    private func pick(_ point: SIMD3<Float>) {
+        guard canPick, !saving else { return }
+        seed = point
+        mode = .object
+        recalculate()
+    }
+
     private func prepare() async {
         let token = request
-        let source = draft, crop = cropped, r = radius
-        let job = Task.detached(priority: .userInitiated) { () -> (MeshData, Int) in
-            let model = try source.preview(cropped: crop, radius: r)
-            return (model, Int(model.colorCoverage * 100))
+        let source = draft, selection = mode, r = radius, center = seed
+        let support = removeSupport, tolerance = gap, existing = copy
+        let job = Task.detached(priority: .userInitiated) { () -> Preview in
+            let model: MeshData
+            var report = ""
+            if selection == .full {
+                if existing, let original = source.chunks.first { model = original }
+                else { model = try source.preview(cropped: false, radius: r) }
+            } else {
+                guard let center else { throw ObjectExtraction.Failure.noSurface }
+                let crop = try source.merged(center: center, radius: r).sanitized()
+                guard crop.triangles > 0 else { throw ScanDraft.Failure.empty }
+                try Task.checkCancellation()
+                if selection == .object {
+                    let isolated = try ObjectExtraction.extract(crop, seed: center, radius: r,
+                                                               removeSupport: support, gap: tolerance)
+                    model = isolated.mesh
+                    if support {
+                        report = isolated.supportHeight != nil ? "已切除水平支撑面" : "未识别到可靠支撑面"
+                    } else { report = "未切除支撑面" }
+                    report += " · 移除 \(isolated.removedFaces.formatted()) 个不相连的面"
+                } else {
+                    model = crop
+                    report = "保留球内完整三角面，可能包含背景。"
+                }
+            }
+            try Task.checkCancellation()
+            return Preview(mesh: model, coverage: Int(model.colorCoverage * 100), report: report)
         }
         do {
-            let (model, percent) = try await withTaskCancellationHandler {
+            let preview = try await withTaskCancellationHandler {
                 try await job.value
             } onCancel: { job.cancel() }
             guard !Task.isCancelled, request == token else { return }
-            result = model
-            coverage = percent
+            result = preview
         } catch {
             guard !Task.isCancelled, request == token else { return }
             previewError = error.localizedDescription
         }
     }
 
+    @ViewBuilder private var canvas: some View {
+        if let result {
+            Preview3D(mesh: result.mesh, wire: false, onPick: canPick ? pick : nil)
+                .id(request).clipShape(RoundedRectangle(cornerRadius: 16))
+            Text("\(result.mesh.count.formatted()) 顶点 · \(result.mesh.triangles.formatted()) 面 · 颜色覆盖 \(result.coverage)%")
+                .font(.caption.monospacedDigit())
+        } else if let previewError {
+            VStack(spacing: 8) {
+                Image(systemName: "viewfinder").font(.largeTitle)
+                Text(previewError).font(.callout).multilineTextAlignment(.center)
+                if mode != .full {
+                    Button("返回全部网格") { mode = .full; recalculate() }
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ProgressView("正在整理网格…").frame(maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder private var options: some View {
+        if draft.info.mode == .object {
+            if seed != nil {
+                Picker("保留范围", selection: $mode) {
+                    ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).onChange(of: mode) { _, _ in recalculate() }
+            }
+            if canPick {
+                Label("旋转模型，轻点目标表面即可提取物体。", systemImage: "hand.tap")
+                    .font(.footnote).foregroundStyle(.mint)
+            } else {
+                HStack {
+                    Text("半径")
+                    Slider(value: $radius, in: 0.15...2.0, step: 0.01, onEditingChanged: { editing = $0 })
+                        .onChange(of: radius) { _, _ in recalculate() }
+                    Text(String(format: "%.2f m", radius)).monospacedDigit()
+                }.font(.subheadline)
+                if mode == .object {
+                    Toggle("尝试去掉桌面或地面", isOn: $removeSupport)
+                        .font(.subheadline).onChange(of: removeSupport) { _, _ in recalculate() }
+                    HStack {
+                        Text("跨越缝隙").font(.subheadline)
+                        Picker("缝隙", selection: $gap) {
+                            Text("关闭").tag(Float(0))
+                            Text("4 mm").tag(Float(0.004))
+                            Text("12 mm").tag(Float(0.012))
+                        }.pickerStyle(.segmented).onChange(of: gap) { _, _ in recalculate() }
+                    }
+                }
+                if let result {
+                    Text(result.report).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var commit: some View {
+        Button {
+            guard let result, !saving else { return }
+            save(result.mesh, mode == .full ? .room : .object) { message in
+                if let message { savingError = message }
+                else if copy { saved = true }
+                else { dismiss() }
+            }
+        } label: {
+            HStack {
+                if saving { ProgressView() }
+                Text(saving ? "保存中…" : (copy ? "另存为新模型" : (mode == .full ? "保存全部网格" : "仅保存当前预览")))
+            }.frame(maxWidth: .infinity)
+        }.buttonStyle(.borderedProminent).controlSize(.large)
+            .disabled(result == nil || editing || (copy && mode == .full))
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 14) {
-                if let result {
-                    Preview3D(mesh: result, wire: false).id(request)
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                    Text("\(result.count.formatted()) 顶点 · \(result.triangles.formatted()) 面 · 颜色覆盖 \(coverage)%")
-                        .font(.caption.monospacedDigit())
-                } else if let previewError {
-                    ContentUnavailableView("无法生成预览", systemImage: "viewfinder", description: Text(previewError))
-                } else {
-                    ProgressView("正在整理网格…").frame(maxHeight: .infinity)
+            VStack(spacing: 12) {
+                canvas
+                options
+                if mode == .object {
+                    Text("误删时切换到半径裁剪，或在“全部”中重新点选。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                if draft.info.center != nil {
-                    Toggle("仅保留球形范围内的完整三角面", isOn: $cropped)
-                        .font(.subheadline).onChange(of: cropped) { _, _ in recalculate() }
-                    if cropped {
-                        HStack {
-                            Text("半径")
-                            Slider(value: $radius, in: 0.15...2.0, step: 0.01, onEditingChanged: { editing = $0 })
-                                .onChange(of: radius) { _, _ in recalculate() }
-                            Text(String(format: "%.2f m", radius)).monospacedDigit()
-                        }.font(.subheadline)
-                    }
-                }
-                Text(cropped ? "检查有无缺口或多余背景，可调整半径后再保存。" : "当前将保存全部网格，包括周围环境。")
-                    .font(.footnote).foregroundStyle(.secondary)
-                Button {
-                    guard let result else { return }
-                    scanner.saveReviewed(result, as: cropped ? .object : .room) { message in
-                        if let message { savingError = message } else { dismiss() }
-                    }
-                } label: {
-                    HStack {
-                        if scanner.saving { ProgressView() }
-                        Text(scanner.saving ? "保存中…" : "保存当前预览")
-                    }.frame(maxWidth: .infinity)
-                }.buttonStyle(.borderedProminent).controlSize(.large)
-                    .disabled(result == nil || editing)
-            }.padding().navigationTitle("保存前预览").navigationBarTitleDisplayMode(.inline)
+                commit
+            }.padding().navigationTitle(copy ? "提取物体" : "保存前预览").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("返回") { dismiss() }.disabled(scanner.saving)
+                        Button("返回") { dismiss() }.disabled(saving)
                     }
                 }
-                .disabled(scanner.saving)
-                .interactiveDismissDisabled(scanner.saving)
+                .disabled(saving)
+                .interactiveDismissDisabled(saving)
                 .task(id: request) {
                     do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
                     await prepare()
@@ -100,6 +228,9 @@ struct ScanReview: View {
                 .alert("未能保存", isPresented: Binding(get: { savingError != nil }, set: { if !$0 { savingError = nil } })) {
                     Button("确定") { savingError = nil }
                 } message: { Text(savingError ?? "") }
+                .alert("已另存到模型库", isPresented: $saved) {
+                    Button("返回") { dismiss() }
+                } message: { Text("原始模型已保留。") }
         }
     }
 }
