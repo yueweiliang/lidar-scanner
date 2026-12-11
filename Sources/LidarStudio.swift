@@ -155,9 +155,9 @@ enum ScanStore {
         changed.name = String(title.prefix(80))
         try JSONEncoder().encode(changed).write(to: changed.folder.appendingPathComponent("record.json"), options: .atomic)
     }
-    static func save(_ mesh: MeshData, mode: ScanMode) throws -> ScanRecord {
+    static func save(_ mesh: MeshData, mode: ScanMode, name: String? = nil) throws -> ScanRecord {
         guard mesh.isValid else { throw NSError(domain: "LidarStudio", code: 2, userInfo: [NSLocalizedDescriptionKey:"模型数据无效，无法保存。"]) }
-        let record = ScanRecord(id: UUID(), name: (mode == .room ? "空间" : "物体") + " · " + Date().formatted(date: .abbreviated, time: .shortened), date: Date(), mode: mode == .room ? .room : .object, vertices: mesh.count, triangles: mesh.triangles)
+        let record = ScanRecord(id: UUID(), name: name ?? ((mode == .room ? "空间" : "物体") + " · " + Date().formatted(date: .abbreviated, time: .shortened)), date: Date(), mode: mode == .room ? .room : .object, vertices: mesh.count, triangles: mesh.triangles)
         let fm = FileManager.default
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         let staging = base.appendingPathComponent(".staging-" + record.id.uuidString, isDirectory: true)
@@ -589,6 +589,7 @@ struct ModelPage: View {
                     Button(wire ? "实体模式" : "线框模式") { wire.toggle(); resetID = UUID() }
                     Spacer()
                     Button("重置视角") { resetID = UUID() }
+                    NavigationLink("裁剪编辑") { MeshEditorPage(original: mesh, record: record) }
                 }.buttonStyle(.bordered)
                 Text("拖动旋转 · 双指缩放和平移").font(.caption).foregroundStyle(.secondary)
                 let d = mesh.dimensions

@@ -85,6 +85,25 @@ final class MeshTests: XCTestCase {
         let obj = try String(contentsOf: folder.appendingPathComponent("model.obj"), encoding: .utf8)
         XCTAssertTrue(obj.hasSuffix("f 35998 35999 36000\n"))
     }
+    func testCropSplitsCrossingTriangle() throws {
+        let mesh = triangle()
+        let box = MeshCropBox(lower: SIMD3<Float>(0,0,0), upper: SIMD3<Float>(1,3,0))
+        let result = try box.clip(mesh)
+        XCTAssertTrue(result.isValid)
+        XCTAssertEqual(result.triangles, 2)
+        XCTAssertEqual(result.surfaceArea, 2.25, accuracy: 0.00001)
+        for i in 0..<result.count { XCTAssertLessThanOrEqual(result.point(i).x, 1) }
+        XCTAssertEqual(mesh.triangles, 1)
+    }
+    func testCropFullBoundsAndEmpty() throws {
+        let mesh = triangle()
+        let box = try XCTUnwrap(MeshCropBox.bounds(of: mesh))
+        XCTAssertEqual(try box.clip(mesh).surfaceArea, mesh.surfaceArea, accuracy: 0.00001)
+        let empty = MeshCropBox(lower: SIMD3<Float>(4,4,4), upper: SIMD3<Float>(5,5,5))
+        XCTAssertThrowsError(try empty.clip(mesh))
+        let invalid = MeshCropBox(lower: SIMD3<Float>(1,1,1), upper: .zero)
+        XCTAssertThrowsError(try invalid.clip(mesh))
+    }
     func testModelRoundTripAndExports() throws {
         let mesh = triangle()
         let r = try ScanStore.save(mesh, mode: .object)
