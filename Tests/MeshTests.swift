@@ -38,12 +38,34 @@ final class MeshTests: XCTestCase {
         XCTAssertEqual(MeshData.polygonArea(Array(square.reversed())), 6, accuracy: 0.00001)
         XCTAssertEqual(MeshData.polygonArea([]), 0)
     }
+    func testBinaryArchiveRejectsCorruption() throws {
+        let encoded = try MeshArchive.encode(triangle())
+        XCTAssertEqual(encoded.count, 16 + 36 + 12)
+        XCTAssertEqual(try MeshArchive.decode(encoded).points, triangle().points)
+        XCTAssertThrowsError(try MeshArchive.decode(Data(encoded.dropLast())))
+        var broken = encoded
+        broken[0] = 0
+        XCTAssertThrowsError(try MeshArchive.decode(broken))
+        broken = encoded
+        broken[8] = 255
+        XCTAssertThrowsError(try MeshArchive.decode(broken))
+        broken = encoded
+        broken[broken.count - 1] = 255
+        XCTAssertThrowsError(try MeshArchive.decode(broken))
+        XCTAssertThrowsError(try MeshArchive.encode(MeshData()))
+    }
+    func testLegacyArchiveStillOpens() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try JSONEncoder().encode(triangle()).write(to: folder.appendingPathComponent("mesh.json"))
+        XCTAssertEqual(try MeshArchive.read(folder: folder).faces, triangle().faces)
+    }
     func testModelRoundTripAndExports() throws {
         let mesh = triangle()
         let r = try ScanStore.save(mesh, mode: .object)
         defer { try? FileManager.default.removeItem(at: r.folder) }
-        let data = try Data(contentsOf: r.folder.appendingPathComponent("mesh.json"))
-        let restored = try JSONDecoder().decode(MeshData.self, from: data)
+        let restored = try MeshArchive.read(folder: r.folder)
         XCTAssertEqual(restored.faces, mesh.faces)
         XCTAssertEqual(restored.points, mesh.points)
         let stl = try Data(contentsOf: r.folder.appendingPathComponent("model.stl"))

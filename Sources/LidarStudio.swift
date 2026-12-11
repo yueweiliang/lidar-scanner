@@ -142,7 +142,7 @@ enum ScanStore {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Scans", isDirectory: true)
     }
     static func records() -> [ScanRecord] {
-        let urls = (try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? []
+        let urls = (try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         return urls.compactMap { url in
             guard let data = try? Data(contentsOf: url.appendingPathComponent("record.json")) else { return nil }
             return try? JSONDecoder().decode(ScanRecord.self, from: data)
@@ -159,9 +159,11 @@ enum ScanStore {
         guard mesh.isValid else { throw NSError(domain: "LidarStudio", code: 2, userInfo: [NSLocalizedDescriptionKey:"模型数据无效，无法保存。"]) }
         let record = ScanRecord(id: UUID(), name: (mode == .room ? "空间" : "物体") + " · " + Date().formatted(date: .abbreviated, time: .shortened), date: Date(), mode: mode == .room ? .room : .object, vertices: mesh.count, triangles: mesh.triangles)
         let fm = FileManager.default
-        try fm.createDirectory(at: record.folder, withIntermediateDirectories: true)
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        let staging = base.appendingPathComponent(".staging-" + record.id.uuidString, isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         do {
-            try JSONEncoder().encode(mesh).write(to: record.folder.appendingPathComponent("mesh.json"), options: .atomic)
+            try MeshArchive.encode(mesh).write(to: staging.appendingPathComponent("mesh.ldm"), options: .atomic)
             var obj = "# LidarStudio / meters\n"
             var ply = "ply\nformat ascii 1.0\ncomment units meters\nelement vertex \(mesh.count)\nproperty float x\nproperty float y\nproperty float z\nelement face \(mesh.triangles)\nproperty list uchar int vertex_indices\nend_header\n"
             for i in 0..<mesh.count {
@@ -174,8 +176,8 @@ enum ScanStore {
                 obj += "f \(a+1) \(b+1) \(c+1)\n"
                 ply += "3 \(a) \(b) \(c)\n"
             }
-            try obj.write(to: record.folder.appendingPathComponent("model.obj"), atomically: true, encoding: .utf8)
-            try ply.write(to: record.folder.appendingPathComponent("model.ply"), atomically: true, encoding: .utf8)
+            try obj.write(to: staging.appendingPathComponent("model.obj"), atomically: true, encoding: .utf8)
+            try ply.write(to: staging.appendingPathComponent("model.ply"), atomically: true, encoding: .utf8)
             // Binary STL stores coordinates in millimeters; STL has no built-in unit metadata.
             var stl = Data(repeating: 0, count: 80)
             func addUInt(_ n: UInt32) {
@@ -191,10 +193,11 @@ enum ScanStore {
                 for value in [n.x,n.y,n.z,a.x*1000,a.y*1000,a.z*1000,b.x*1000,b.y*1000,b.z*1000,c.x*1000,c.y*1000,c.z*1000] { addFloat(value) }
                 stl.append(contentsOf: [UInt8(0), UInt8(0)])
             }
-            try stl.write(to: record.folder.appendingPathComponent("model.stl"), options: .atomic)
-            try JSONEncoder().encode(record).write(to: record.folder.appendingPathComponent("record.json"), options: .atomic)
+            try stl.write(to: staging.appendingPathComponent("model.stl"), options: .atomic)
+            try JSONEncoder().encode(record).write(to: staging.appendingPathComponent("record.json"), options: .atomic)
+            try fm.moveItem(at: staging, to: record.folder)
             return record
-        } catch { try? fm.removeItem(at: record.folder); throw error }
+        } catch { try? fm.removeItem(at: staging); throw error }
     }
 }
 
@@ -602,10 +605,9 @@ struct ModelPage: View {
             else { ProgressView("加载模型…").frame(maxHeight: .infinity) }
         }.padding(16).navigationTitle(record.name).navigationBarTitleDisplayMode(.inline)
         .task {
-            let url = record.folder.appendingPathComponent("mesh.json")
+            let folder = record.folder
             let data = await Task.detached(priority: .userInitiated) { () -> MeshData? in
-                guard let bytes = try? Data(contentsOf: url) else { return nil }
-                return try? JSONDecoder().decode(MeshData.self, from: bytes)
+                try? MeshArchive.read(folder: folder)
             }.value
             let valid = data?.isValid == true ? data : nil
             surfaceArea = await Task.detached(priority: .userInitiated) { valid?.surfaceArea ?? 0 }.value
