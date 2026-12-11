@@ -26,8 +26,14 @@ struct MeshData: Codable {
         guard let colors, count > 0, colors.count == count*4 else { return 0 }
         return Double(stride(from: 3, to: colors.count, by: 4).reduce(0) { $0 + (colors[$1] > 0 ? 1 : 0) }) / Double(count)
     }
+    private static func missingColors(_ count: Int) -> [UInt8] {
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(count * 4)
+        for _ in 0..<count { bytes.append(contentsOf: MeshColor.missing) }
+        return bytes
+    }
     mutating func appendColor(_ color: [UInt8], previousCount: Int) {
-        if colors == nil { colors = Array(repeating: MeshColor.missing, count: previousCount).flatMap { $0 } }
+        if colors == nil { colors = Self.missingColors(previousCount) }
         colors?.append(contentsOf: color)
     }
     var count: Int { points.count / 3 }
@@ -79,7 +85,7 @@ struct MeshData: Codable {
         if !wire, let colors, colors.count == count*4 {
             var rgba = colors
             for i in stride(from: 3, to: rgba.count, by: 4) { rgba[i] = 255 }
-            var floats = rgba.map { Float($0)/255 }
+            let floats = rgba.map { Float($0)/255 }
             let bytes = floats.withUnsafeBytes { Data($0) }
             sources.append(SCNGeometrySource(data: bytes, semantic: .color, vectorCount: count,
                                              usesFloatComponents: true, componentsPerVector: 4,
@@ -130,7 +136,9 @@ struct MeshData: Codable {
         guard let center else {
             let base = UInt32(count)
             if colors != nil || other.colors != nil {
-                for i in 0..<other.count { appendColor(other.color(at:i), previousCount:Int(base)) }
+                if colors == nil { colors = Self.missingColors(count) }
+                if let incoming = other.colors { colors?.append(contentsOf: incoming) }
+                else { colors?.append(contentsOf: Self.missingColors(other.count)) }
             }
             points += other.points
             faces += other.faces.map { $0 + base }
@@ -171,7 +179,9 @@ enum ScanStore {
         let urls = (try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         return urls.compactMap { url in
             guard let data = try? Data(contentsOf: url.appendingPathComponent("record.json")) else { return nil }
-            return try? JSONDecoder().decode(ScanRecord.self, from: data)
+            guard let record = try? JSONDecoder().decode(ScanRecord.self, from: data),
+                  url.lastPathComponent == record.id.uuidString else { return nil }
+            return record
         }.sorted { $0.date > $1.date }
     }
     static func rename(_ record: ScanRecord, to name: String) throws {
@@ -181,16 +191,15 @@ enum ScanStore {
         changed.name = String(title.prefix(80))
         try JSONEncoder().encode(changed).write(to: changed.folder.appendingPathComponent("record.json"), options: .atomic)
     }
-    static func save(_ mesh: MeshData, mode: ScanMode, name: String? = nil) throws -> ScanRecord {
+    static func save(_ mesh: MeshData, mode: ScanMode, name: String? = nil, id: UUID = UUID()) throws -> ScanRecord {
         guard mesh.isValid else { throw NSError(domain: "LidarStudio", code: 2, userInfo: [NSLocalizedDescriptionKey:"模型数据无效，无法保存。"]) }
-        let record = ScanRecord(id: UUID(), name: name ?? ((mode == .room ? "空间" : "物体") + " · " + Date().formatted(date: .abbreviated, time: .shortened)), date: Date(), mode: mode == .room ? .room : .object, vertices: mesh.count, triangles: mesh.triangles)
+        let record = ScanRecord(id: id, name: name ?? ((mode == .room ? "空间" : "物体") + " · " + Date().formatted(date: .abbreviated, time: .shortened)), date: Date(), mode: mode == .room ? .room : .object, vertices: mesh.count, triangles: mesh.triangles)
         let fm = FileManager.default
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         let staging = base.appendingPathComponent(".staging-" + record.id.uuidString, isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         do {
             try MeshArchive.encode(mesh).write(to: staging.appendingPathComponent("mesh.ldm"), options: .atomic)
-            try MeshExporter.write(mesh, to: staging)
             try JSONEncoder().encode(record).write(to: staging.appendingPathComponent("record.json"), options: .atomic)
             try fm.moveItem(at: staging, to: record.folder)
             return record
@@ -227,7 +236,16 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     private var measureStart: SIMD3<Float>?
     private var lastStats = Date.distantPast
     private let meshQueue = DispatchQueue(label: "studio.mesh.processing", qos: .userInitiated)
-    private var processing = false
+    @Published private(set) var processing = false
+    @Published private(set) var restoring = true
+    @Published private(set) var recoveryFailed = false
+    @Published private(set) var lastCheckpoint: Date?
+    @Published private(set) var draftWarning: String?
+    @Published var reviewDraft: ScanDraft?
+    private var draftID = UUID()
+    private var checkpointBusy = false
+    private var lastAttempt = Date.distantPast
+    private var reviewAfterBatch = false
     private var captureGeneration = UUID()
     private var removedDuringProcessing = Set<UUID>()
     override init() {
@@ -237,13 +255,16 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         view.session.delegateQueue = .main
         view.automaticallyUpdatesLighting = true
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
+        restoreDraft()
     }
     func start() {
-        guard !running, !saving, !hasDraft else { return }
+        guard !running, !saving, !hasDraft, !restoring, !recoveryFailed else { return }
         guard ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) else { error = "当前设备不支持 LiDAR 三维重建。"; return }
         if AVCaptureDevice.authorizationStatus(for: .video) == .denied || AVCaptureDevice.authorizationStatus(for: .video) == .restricted {
             error = "请在设置中允许摄像头权限。"; return
         }
+        captureGeneration = UUID()
+        lastStats = .distantPast
         nodes.values.forEach { $0.removeFromParentNode() }
         markers.forEach { $0.removeFromParentNode() }
         nodes.removeAll(); meshes.removeAll(); markers.removeAll()
@@ -266,14 +287,16 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         running = false
         canResume = false
     }
-    func pause() {
+    func pause(resumable: Bool = true) {
         guard running, hasDraft, !saving else { return }
-        stop()
-        canResume = true
-        status = "已手动暂停；可继续扫描或保存"
+        view.session.pause()
+        running = false
+        canResume = resumable
+        status = resumable ? "已暂停，可继续扫描或预览保存" : "已停止采集，可预览保存已有网格"
+        if !processing { checkpoint(force: true) }
     }
     func resume() {
-        guard canResume, hasDraft, !running, !saving else { return }
+        guard canResume, hasDraft, !running, !saving, !processing, reviewDraft == nil else { return }
         guard let config = view.session.configuration else {
             canResume = false; status = "无法恢复定位；请保存已有网格"; return
         }
@@ -321,7 +344,14 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         status = "继续扫描"
     }
     func discard() {
-        stop(); hasDraft = false; meshes.removeAll()
+        guard !saving, !restoring else { return }
+        stop()
+        reviewAfterBatch = false
+        recoveryFailed = false
+        hasDraft = false
+        removeCheckpoint()
+        meshes.removeAll()
+        lastMeshUpdate.removeAll()
         nodes.values.forEach { $0.removeFromParentNode() }; nodes.removeAll()
         clearMeasurement(); vertices = 0; triangles = 0; target = nil; hasTarget = false
         status = "已放弃当前扫描"
@@ -341,11 +371,15 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         guard running else { return }
         if processing { for a in anchors { removedDuringProcessing.insert(a.identifier) } }
         for a in anchors { lastMeshUpdate.removeValue(forKey: a.identifier); meshes.removeValue(forKey: a.identifier); nodes.removeValue(forKey: a.identifier)?.removeFromParentNode() }
+        updateCounts()
     }
     func session(_ session: ARSession, didFailWithError error: Error) {
-        stop(); self.error = error.localizedDescription
+        guard hasDraft else { return }
+        pause(resumable: false)
+        canResume = false
+        self.error = error.localizedDescription
     }
-    func sessionWasInterrupted(_ session: ARSession) { stop(); status = "扫描中断，请重新开始" }
+    func sessionWasInterrupted(_ session: ARSession) { pause() }
     private func ingest(_ anchors: [ARAnchor]) {
         guard running, !processing else { return }
         let now = Date()
@@ -378,7 +412,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
             DispatchQueue.main.async {
                 self.processing = false
                 defer { self.removedDuringProcessing.removeAll() }
-                guard self.running, self.captureGeneration == generation else { return }
+                guard self.hasDraft, self.captureGeneration == generation else { return }
                 for (id, data, geometry) in results {
                     guard !self.removedDuringProcessing.contains(id) else { continue }
                     self.lastMeshUpdate[id] = now
@@ -392,11 +426,18 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
                         self.nodes[id] = node
                     }
                 }
-                self.vertices = self.meshes.values.reduce(0) { $0 + $1.count }
-                self.triangles = self.meshes.values.reduce(0) { $0 + $1.triangles }
+                self.updateCounts()
                 if self.triangles > 800_000 {
-                    self.stop()
-                    self.status = "网格较大，已暂停；请保存当前成果"
+                    self.canResume = false
+                    if self.running { self.pause(resumable: false) }
+                    else { self.checkpoint(force: true) }
+                    self.status = "网格较大，已停止采集，请预览并保存"
+                } else {
+                    self.checkpoint(force: !self.running)
+                }
+                if self.reviewAfterBatch {
+                    self.reviewAfterBatch = false
+                    self.review()
                 }
             }
         }
@@ -452,27 +493,124 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
             status = "围绕物体缓慢移动，保存时按半径裁剪"
         }
     }
-    func save() {
-        guard hasDraft, !saving else { return }
-        if mode == .object && target == nil { error = "先点击物体表面确定裁剪中心。"; return }
-        guard !meshes.isEmpty else { error = "尚未采集到网格，请继续移动手机。"; return }
-        let chunks = meshes.keys.sorted { $0.uuidString < $1.uuidString }.compactMap { meshes[$0] }, center = mode == .object ? target : nil, r = radius, m = mode
-        stop(); saving = true; status = "正在保存模型…"
-        DispatchQueue.global(qos: .userInitiated).async {
-            var all = MeshData()
-            for chunk in chunks { all.append(chunk, center: center, radius: r) }
-            all = all.sanitized()
+    private func snapshot() -> ScanDraft {
+        let info = ScanDraft.Info(version: 1, id: draftID, mode: mode == .room ? .room : .object,
+                                  center: target, radius: radius, date: Date())
+        let chunks = meshes.keys.sorted { $0.uuidString < $1.uuidString }.compactMap { meshes[$0] }
+        return ScanDraft(info: info, chunks: chunks)
+    }
+
+    func restoreDraft() {
+        guard !hasDraft, !saving else { return }
+        restoring = true
+        recoveryFailed = false
+        DraftStore.queue.async {
             do {
-                guard all.triangles > 0 else { throw NSError(domain: "LidarStudio", code: 1, userInfo: [NSLocalizedDescriptionKey:"裁剪范围内没有网格，请扩大半径后重新扫描。"]) }
-                _ = try ScanStore.save(all, mode: m)
+                let draft = try DraftStore.local.read()
                 DispatchQueue.main.async {
-                    self.records = ScanStore.records(); self.saving = false; self.hasDraft = false
-                    self.meshes.removeAll(); self.nodes.values.forEach { $0.removeFromParentNode() }; self.nodes.removeAll()
-                    self.markers.forEach { $0.removeFromParentNode() }; self.markers.removeAll()
-                    self.status = "保存成功，可在模型库查看"
+                    self.restoring = false
+                    guard let draft, let mesh = draft.chunks.first else { return }
+                    if self.records.contains(where: { $0.id == draft.id }) {
+                        self.removeCheckpoint()
+                        return
+                    }
+                    self.draftID = draft.id
+                    self.mode = draft.info.mode == .room ? .room : .object
+                    self.target = draft.info.center
+                    self.hasTarget = self.target != nil
+                    self.radius = draft.info.radius
+                    self.meshes = [draft.id: mesh]
+                    self.updateCounts()
+                    self.hasDraft = true
+                    self.lastCheckpoint = draft.info.date
+                    self.status = "已恢复本机草稿，可预览并保存。重新启动后无法继续定位。"
                 }
             } catch {
-                DispatchQueue.main.async { self.saving = false; self.error = error.localizedDescription; self.status = "保存失败" }
+                DispatchQueue.main.async {
+                    self.restoring = false
+                    self.recoveryFailed = true
+                    self.status = "草稿暂时无法读取，请解锁设备后重试，或放弃草稿。"
+                }
+            }
+        }
+    }
+
+    private func checkpoint(force: Bool = false) {
+        guard hasDraft, !saving, !meshes.isEmpty else { return }
+        guard force || (!checkpointBusy && Date().timeIntervalSince(lastAttempt) >= 20) else { return }
+        let draft = snapshot()
+        lastAttempt = Date()
+        checkpointBusy = true
+        DraftStore.queue.async {
+            let failure: String?
+            do { try DraftStore.local.write(draft); failure = nil }
+            catch { failure = error.localizedDescription }
+            DispatchQueue.main.async {
+                guard self.draftID == draft.id, self.hasDraft else { return }
+                self.checkpointBusy = false
+                self.draftWarning = failure
+                if failure == nil { self.lastCheckpoint = draft.info.date }
+            }
+        }
+    }
+
+    private func removeCheckpoint() {
+        draftID = UUID()
+        lastAttempt = .distantPast
+        lastCheckpoint = nil
+        checkpointBusy = false
+        draftWarning = nil
+        restoring = true
+        DraftStore.queue.async {
+            defer { DispatchQueue.main.async { self.restoring = false } }
+            do { try DraftStore.local.remove() }
+            catch {
+                DispatchQueue.main.async {
+                    self.recoveryFailed = true
+                    self.status = "未能清除旧草稿，请重试。"
+                }
+            }
+        }
+    }
+
+    private func updateCounts() {
+        vertices = meshes.values.reduce(0) { $0 + $1.count }
+        triangles = meshes.values.reduce(0) { $0 + $1.triangles }
+    }
+
+    func review() {
+        guard hasDraft, !saving else { return }
+        if running { pause() }
+        if processing {
+            reviewAfterBatch = true
+            status = "正在接收最后一批网格…"
+            return
+        }
+        guard !meshes.isEmpty else { error = "尚未采集到网格，请继续扫描。"; return }
+        reviewDraft = snapshot()
+    }
+
+    func saveReviewed(_ model: MeshData, as kind: ScanMode, completion: @escaping (String?) -> Void) {
+        guard hasDraft, !running, !saving, reviewDraft?.id == draftID else { return }
+        let id = draftID
+        saving = true
+        status = "正在保存模型…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                _ = try ScanStore.save(model, mode: kind, id: id)
+                DispatchQueue.main.async {
+                    self.records = ScanStore.records()
+                    self.saving = false
+                    self.discard()
+                    self.status = "保存成功，可在模型库查看"
+                    completion(nil)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.saving = false
+                    self.status = "保存失败，已保留草稿"
+                    completion(error.localizedDescription)
+                }
             }
         }
     }
@@ -486,23 +624,66 @@ struct CameraView: UIViewRepresentable {
 struct Preview3D: UIViewRepresentable {
     let mesh: MeshData
     let wire: Bool
+
+    final class Coordinator {
+        var wire = false
+        weak var model: SCNNode?
+        var task: Task<Void, Never>?
+        func applyStyle() {
+            guard let material = model?.geometry?.firstMaterial else { return }
+            material.fillMode = wire ? .lines : .fill
+            material.lightingModel = wire ? .constant : .lambert
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> SCNView {
         let v = SCNView(frame: .zero)
-        let s = SCNScene(), node = SCNNode(geometry: mesh.geometry(wire: wire))
-        s.rootNode.addChildNode(node)
-        let (lo, hi) = node.boundingBox
-        let center = SIMD3<Float>((lo.x+hi.x)/2, (lo.y+hi.y)/2, (lo.z+hi.z)/2)
-        let d = max(0.2, max(hi.x-lo.x, max(hi.y-lo.y, hi.z-lo.z)))
-        let camera = SCNNode(); camera.camera = SCNCamera(); camera.camera?.zFar = Double(max(100, d*10))
-        camera.simdPosition = center + SIMD3<Float>(d*0.9, d*0.65, d*1.5)
-        camera.look(at: SCNVector3(center.x, center.y, center.z))
-        s.rootNode.addChildNode(camera)
-        v.scene = s; v.pointOfView = camera; v.allowsCameraControl = true
-        v.autoenablesDefaultLighting = true; v.backgroundColor = UIColor(red: 0.05, green: 0.08, blue: 0.11, alpha: 1)
-        v.defaultCameraController.target = SCNVector3(center.x, center.y, center.z)
+        v.backgroundColor = UIColor(red: 0.05, green: 0.08, blue: 0.11, alpha: 1)
+        let spinner = UIActivityIndicatorView(style: .large)
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        v.addSubview(spinner)
+        NSLayoutConstraint.activate([spinner.centerXAnchor.constraint(equalTo: v.centerXAnchor),
+                                     spinner.centerYAnchor.constraint(equalTo: v.centerYAnchor)])
+        spinner.startAnimating()
+        let coordinator = context.coordinator
+        let source = mesh
+        coordinator.wire = wire
+        coordinator.task = Task { @MainActor [weak v, weak coordinator] in
+            let geometry = await Task.detached(priority: .userInitiated) { source.geometry() }.value
+            guard !Task.isCancelled, let v, let coordinator else { return }
+            let s = SCNScene(), node = SCNNode(geometry: geometry)
+            s.rootNode.addChildNode(node)
+            let (lo, hi) = node.boundingBox
+            let center = SIMD3<Float>((lo.x+hi.x)/2, (lo.y+hi.y)/2, (lo.z+hi.z)/2)
+            let d = max(0.05, max(hi.x-lo.x, max(hi.y-lo.y, hi.z-lo.z)))
+            let camera = SCNNode()
+            camera.camera = SCNCamera()
+            camera.camera?.zNear = Double(max(0.001, d * 0.001))
+            camera.camera?.zFar = Double(max(100, d*10))
+            camera.simdPosition = center + SIMD3<Float>(d*0.9, d*0.65, d*1.5)
+            camera.look(at: SCNVector3(center.x, center.y, center.z))
+            s.rootNode.addChildNode(camera)
+            coordinator.model = node
+            coordinator.applyStyle()
+            v.scene = s
+            v.pointOfView = camera
+            v.allowsCameraControl = true
+            v.autoenablesDefaultLighting = true
+            v.defaultCameraController.target = SCNVector3(center.x, center.y, center.z)
+            spinner.removeFromSuperview()
+        }
         return v
     }
-    func updateUIView(_ uiView: SCNView, context: Context) {}
+    func updateUIView(_ uiView: SCNView, context: Context) {
+        if context.coordinator.wire != wire {
+            context.coordinator.wire = wire
+            context.coordinator.applyStyle()
+        }
+    }
+    static func dismantleUIView(_ uiView: SCNView, coordinator: Coordinator) {
+        coordinator.task?.cancel()
+        uiView.scene = nil
+    }
 }
 struct RootView: View {
     @StateObject private var scanner = Scanner()
@@ -514,7 +695,7 @@ struct RootView: View {
             RoomLibraryPage(meshScanner: scanner).tabItem { Label("房间", systemImage: "house") }
         }.tint(.mint)
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background && (scanner.running || scanner.canResume) { scanner.stop(); scanner.status = "已暂停；返回后可保存当前成果" }
+            if phase == .background { scanner.pause() }
         }
         .alert("空间扫描", isPresented: Binding(get: { scanner.error != nil }, set: { if !$0 { scanner.error = nil } })) {
             Button("知道了", role: .cancel) { scanner.error = nil }
@@ -544,12 +725,12 @@ struct ScanPage: View {
                     VStack(spacing: 12) {
                         Image(systemName: scanner.mode.icon).font(.system(size: 64, weight: .ultraLight)).foregroundStyle(.mint)
                         Text(scanner.mode.rawValue).font(.title2.bold())
-                        Text(scanner.mode == .room ? "采集房间及建筑的三维网格" : "点击物体后围绕目标扫描").font(.footnote).foregroundStyle(.secondary)
+                        Text(scanner.hasDraft ? "可预览已采集的网格" : (scanner.mode == .room ? "采集房间及建筑的三维网格" : "点击物体后围绕目标扫描")).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
                 VStack {
                     HStack {
-                        Label(scanner.running ? "采集中" : "待机", systemImage: "circle.fill").foregroundStyle(scanner.running ? .mint : .secondary)
+                        Label(scanner.running ? "采集中" : (scanner.hasDraft ? "已暂停" : "待机"), systemImage: "circle.fill").foregroundStyle(scanner.running ? .mint : .secondary)
                         Spacer()
                         if scanner.running { Button { scanner.toggleMesh() } label: { Image(systemName: scanner.showMesh ? "square.3.layers.3d" : "eye.slash") }.foregroundStyle(.mint) }
                         Text("LiDAR").foregroundStyle(.mint)
@@ -576,13 +757,26 @@ struct ScanPage: View {
                     } label: { Label(scanner.measuring ? "测量中" : "测量", systemImage: "ruler") }.buttonStyle(.bordered).tint(scanner.measuring ? .yellow : .mint)
                 }
             }.padding(.horizontal, 22)
+            if let warning = scanner.draftWarning {
+                Text("草稿写入失败 · \(warning)").foregroundStyle(.orange).font(.caption).lineLimit(2)
+            } else if let date = scanner.lastCheckpoint {
+                Text("本机草稿 · \(date.formatted(date: .omitted, time: .standard)) · 含裁剪前网格")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
             Text(scanner.status).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).lineLimit(2).padding(.horizontal)
             HStack(spacing: 12) {
-                if scanner.hasDraft && !scanner.saving {
+                if scanner.restoring { ProgressView("检查草稿…") }
+                else if scanner.recoveryFailed {
+                    Button("放弃草稿", role: .destructive) { confirmDiscard = true }
+                    Button("重试读取") { scanner.restoreDraft() }.buttonStyle(.bordered)
+                } else if scanner.hasDraft && !scanner.saving {
                     Button("放弃") { confirmDiscard = true }.buttonStyle(.bordered).tint(.secondary)
                     if scanner.running { Button("暂停") { scanner.pause() }.buttonStyle(.bordered) }
-                    else if scanner.canResume { Button("继续") { scanner.resume() }.buttonStyle(.bordered) }
-                    Button { scanner.save() } label: { Label("完成并保存", systemImage: "checkmark.circle.fill").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).tint(.mint)
+                    else if scanner.canResume { Button("继续") { scanner.resume() }.buttonStyle(.bordered).disabled(scanner.processing) }
+                    Button { scanner.review() } label: {
+                        Text("预览保存").frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).tint(.mint)
+                        .disabled(scanner.triangles == 0 || (!scanner.running && scanner.processing))
                 } else {
                     Button { scanner.start() } label: {
                         HStack { if scanner.saving { ProgressView() }; Label(scanner.saving ? "保存中" : "开始扫描", systemImage: "viewfinder") }.frame(maxWidth: .infinity)
@@ -594,12 +788,16 @@ struct ScanPage: View {
             Button("确认放弃", role: .destructive) { scanner.discard() }
             Button("取消", role: .cancel) {}
         }
-        .onDisappear { if scanner.running || scanner.canResume { scanner.stop(); scanner.status = "切换页面，扫描已暂停；可返回保存" } }
+        .onDisappear { scanner.pause() }
+        .sheet(item: $scanner.reviewDraft) { draft in
+            ScanReview(scanner: scanner, draft: draft)
+        }
     }
 }
 struct LibraryPage: View {
     @ObservedObject var scanner: Scanner
     @State private var search = ""
+    @State private var pendingDelete: ScanRecord?
     @State private var renameRecord: ScanRecord?
     @State private var draftName = ""
     private var visible: [ScanRecord] {
@@ -623,16 +821,21 @@ struct LibraryPage: View {
                     }.contextMenu {
                         Button("重命名", systemImage: "pencil") { renameRecord = r; draftName = r.name }
                     }
-                }.onDelete { indices in
-                    let selected = indices.map { visible[$0] }
-                    for r in selected {
-                        do { try FileManager.default.removeItem(at: r.folder) }
-                        catch { scanner.error = error.localizedDescription }
+                    .swipeActions(allowsFullSwipe: false) {
+                        Button("删除", role: .destructive) { pendingDelete = r }
                     }
-                    scanner.records = ScanStore.records()
                 }
             }.navigationTitle("模型库").searchable(text: $search, prompt: "搜索模型")
             .onAppear { scanner.records = ScanStore.records() }
+            .confirmationDialog("删除模型「\(pendingDelete?.name ?? "")」及其所有导出文件？",
+                                isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+                                titleVisibility: .visible, presenting: pendingDelete) { record in
+                Button("确认删除", role: .destructive) {
+                    do { try FileManager.default.removeItem(at: record.folder); scanner.records = ScanStore.records() }
+                    catch { scanner.error = error.localizedDescription }
+                }
+                Button("取消", role: .cancel) {}
+            }
             .alert("重命名模型", isPresented: Binding(get: { renameRecord != nil }, set: { if !$0 { renameRecord = nil } })) {
                 TextField("名称", text: $draftName)
                 Button("取消", role: .cancel) { renameRecord = nil }
@@ -654,70 +857,97 @@ struct ModelPage: View {
     @State private var wire = false
     @State private var resetID = UUID()
     @State private var surfaceArea = 0.0
-    @State private var usdzReady = false
-    @State private var exportingUSDZ = false
+    @State private var dimensions = SIMD3<Float>.zero
+    @State private var coverage = 0
+    @State private var exporting: MeshExporter.Format?
+    @State private var job: Task<URL, Error>?
+    @State private var share: SharedFile?
     @State private var exportError: String?
+
+    private struct SharedFile: Identifiable {
+        let url: URL
+        var id: URL { url }
+    }
+
+    private func export(_ format: MeshExporter.Format, mesh: MeshData) {
+        guard exporting == nil else { return }
+        exporting = format
+        let folder = record.folder
+        let operation = Task.detached(priority: .userInitiated) {
+            try MeshExporter.export(mesh, format: format, to: folder)
+        }
+        job = operation
+        Task {
+            defer { exporting = nil; job = nil }
+            do {
+                let url = try await operation.value
+                if !operation.isCancelled { share = SharedFile(url: url) }
+            } catch is CancellationError {
+                // The preview stays open for another format.
+            } catch { exportError = error.localizedDescription }
+        }
+    }
+
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             if let mesh {
                 Preview3D(mesh: mesh, wire: wire).id(resetID).clipShape(RoundedRectangle(cornerRadius: 16))
                 HStack {
-                    Button(wire ? "实体模式" : "线框模式") { wire.toggle(); resetID = UUID() }
+                    Button(wire ? "实体模式" : "线框模式") { wire.toggle() }
                     Spacer()
                     Button("重置视角") { resetID = UUID() }
                     NavigationLink("裁剪编辑") { MeshEditorPage(original: mesh, record: record) }
-                }.buttonStyle(.bordered)
+                }.buttonStyle(.bordered).disabled(exporting != nil)
                 Text("拖动旋转 · 双指缩放和平移").font(.caption).foregroundStyle(.secondary)
-                let d = mesh.dimensions
-                Text(String(format: "包围盒  %.2f × %.2f × %.2f m", d.x, d.y, d.z)).font(.subheadline.monospacedDigit())
+                Text(String(format: "包围盒  %.2f × %.2f × %.2f m", dimensions.x, dimensions.y, dimensions.z)).font(.subheadline.monospacedDigit())
                 Text(String(format: "网格表面积约 %.2f m²（含全部三角面）", surfaceArea)).font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    ShareLink(item: record.folder.appendingPathComponent("model.obj")) { Label("OBJ 导出", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity) }
-                    ShareLink(item: record.folder.appendingPathComponent("model.ply")) { Label("PLY 导出", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity) }
-                    if FileManager.default.fileExists(atPath: record.folder.appendingPathComponent("model.stl").path) {
-                        ShareLink(item: record.folder.appendingPathComponent("model.stl")) { Label("STL", systemImage: "square.and.arrow.up") }
-                    }
-                }.buttonStyle(.borderedProminent).tint(.mint)
                 if mesh.colors != nil {
-                    Text("真实顶点颜色覆盖率：\(Int(mesh.colorCoverage*100))% · PLY 支持颜色")
-                        .font(.caption2).foregroundStyle(.secondary)
+                    Text("顶点颜色覆盖 \(coverage)%").font(.caption).foregroundStyle(.secondary)
                 }
-                if usdzReady {
-                    ShareLink(item: record.folder.appendingPathComponent("model.usdz")) {
-                        Label("USDZ 导出", systemImage: "square.and.arrow.up")
-                    }.buttonStyle(.bordered).tint(.mint)
-                } else if exportingUSDZ {
-                    ProgressView("正在生成 USDZ…")
+                if let exporting {
+                    HStack {
+                        ProgressView("正在生成 \(exporting.rawValue.uppercased())…")
+                        Spacer()
+                        Button("取消") { job?.cancel() }
+                    }
                 } else {
-                    Button("生成 USDZ") {
-                        exportingUSDZ = true
-                        let url = record.folder.appendingPathComponent("model.usdz")
-                        Task {
-                            defer { exportingUSDZ = false }
-                            do {
-                                try await Task.detached(priority:.userInitiated) { try USDZExporter.write(mesh,to:url) }.value
-                                usdzReady = true
-                            } catch { exportError = error.localizedDescription }
+                    Menu {
+                        ForEach(MeshExporter.Format.allCases) { format in
+                            Button(format.title) { export(format, mesh: mesh) }
                         }
-                    }.buttonStyle(.bordered).tint(.mint)
+                    } label: {
+                        Label("导出模型", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).controlSize(.large)
                 }
-                Text("OBJ / PLY / USDZ：米；STL：毫米").font(.caption2).foregroundStyle(.secondary)
             } else if failed { ContentUnavailableView("模型读取失败", systemImage: "exclamationmark.triangle") }
             else { ProgressView("加载模型…").frame(maxHeight: .infinity) }
         }.padding(16).navigationTitle(record.name).navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(exportingUSDZ)
+        .navigationBarBackButtonHidden(exporting != nil)
+        .sheet(item: $share) { item in ModelShare(url: item.url) }
         .alert("导出失败", isPresented: Binding(get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
             Button("确定") { exportError = nil }
         } message: { Text(exportError ?? "") }
         .task {
-            usdzReady = FileManager.default.fileExists(atPath:record.folder.appendingPathComponent("model.usdz").path)
+            guard mesh == nil else { return }
             let folder = record.folder
-            let data = await Task.detached(priority: .userInitiated) { () -> MeshData? in
-                try? MeshArchive.read(folder: folder)
+            let info = await Task.detached(priority: .userInitiated) { () -> (MeshData, Double, SIMD3<Float>, Int)? in
+                guard let loaded = try? MeshArchive.read(folder: folder) else { return nil }
+                return (loaded, loaded.surfaceArea, loaded.dimensions, Int(loaded.colorCoverage * 100))
             }.value
-            let valid = data?.isValid == true ? data : nil
-            surfaceArea = await Task.detached(priority: .userInitiated) { valid?.surfaceArea ?? 0 }.value
-            mesh = valid; failed = valid == nil
+            guard !Task.isCancelled else { return }
+            guard let info else { failed = true; return }
+            surfaceArea = info.1
+            dimensions = info.2
+            coverage = info.3
+            mesh = info.0
         }
     }
+}
+
+struct ModelShare: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

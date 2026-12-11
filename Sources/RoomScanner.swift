@@ -217,7 +217,7 @@ struct RoomLibraryPage: View {
                         RoomCapturePage()
                     } label: {
                         Label("新建房间结构扫描", systemImage: "square.dashed.inset.filled")
-                    }.disabled(meshScanner.hasDraft || meshScanner.saving)
+                    }.disabled(meshScanner.hasDraft || meshScanner.saving || meshScanner.restoring)
                     if meshScanner.hasDraft {
                         Text("请先保存或放弃网格扫描，再启动房间扫描。")
                             .font(.caption).foregroundStyle(.secondary)

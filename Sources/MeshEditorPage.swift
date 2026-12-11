@@ -23,7 +23,7 @@ struct MeshEditorPage: View {
         return MeshCropBox(lower: bounds.lower+d*SIMD3<Float>(Float(low[0]),Float(low[1]),Float(low[2])),
                            upper: bounds.lower+d*SIMD3<Float>(Float(high[0]),Float(high[1]),Float(high[2])))
     }
-    private func invalidate() { result = nil; previewID = UUID() }
+    private func invalidate() { if result != nil { result = nil; previewID = UUID() } }
     private func reset() {
         low = [0,0,0]; high = [1,1,1]; invalidate()
     }

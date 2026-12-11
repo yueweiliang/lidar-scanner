@@ -145,6 +145,9 @@ final class MeshTests: XCTestCase {
         let r = try ScanStore.save(mesh, mode: .object)
         defer { try? FileManager.default.removeItem(at: r.folder) }
         let restored = try MeshArchive.read(folder: r.folder)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: r.folder.path)), Set(["mesh.ldm", "record.json"]))
+        _ = try MeshExporter.export(restored, format: .stl, to: r.folder)
+        _ = try MeshExporter.export(restored, format: .obj, to: r.folder)
         XCTAssertEqual(restored.faces, mesh.faces)
         XCTAssertEqual(restored.points, mesh.points)
         let stl = try Data(contentsOf: r.folder.appendingPathComponent("model.stl"))

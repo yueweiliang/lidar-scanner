@@ -41,6 +41,7 @@ enum USDZExporter {
         var checksum: UInt32 = 0xffffffff
         var length: UInt64 = 0
         func flush() throws {
+            try Task.checkCancellation()
             guard !buffer.isEmpty else { return }
             checksum = crc(buffer,state:checksum)
             length += UInt64(buffer.count)

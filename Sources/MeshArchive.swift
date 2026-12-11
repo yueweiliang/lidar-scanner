@@ -19,7 +19,7 @@ enum MeshArchive {
         var header = magic
         if mesh.colors != nil { header[6] = 2 }
         var data = Data(header)
-        data.reserveCapacity(16 + mesh.points.count * 4 + mesh.faces.count * 4)
+        data.reserveCapacity(16 + mesh.points.count * 4 + mesh.faces.count * 4 + (mesh.colors?.count ?? 0))
         func add(_ n: UInt32) {
             var le = n.littleEndian
             withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }

@@ -43,37 +43,88 @@ enum MeshExporter {
             try handle.close()
         }
     }
-    static func write(_ mesh: MeshData, to folder: URL) throws {
-        guard mesh.isValid else { throw CocoaError(.fileWriteUnknown) }
-        let obj = try Writer(folder.appendingPathComponent("model.obj"))
-        let ply = try Writer(folder.appendingPathComponent("model.ply"))
-        let stl = try Writer(folder.appendingPathComponent("model.stl"))
-        try obj.append("# LidarStudio / meters\n")
-        try ply.append("ply\nformat ascii 1.0\ncomment units meters\nelement vertex \(mesh.count)\nproperty float x\nproperty float y\nproperty float z\n\(mesh.colors == nil ? "" : "property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar color_samples\n")element face \(mesh.triangles)\nproperty list uchar int vertex_indices\nend_header\n")
-        try stl.append(Data(repeating: 0, count: 80))
-        try stl.append(word: UInt32(mesh.triangles))
-        for i in 0..<mesh.count {
-            let p = mesh.point(i), line = "\(p.x) \(p.y) \(p.z)\n"
-            try obj.append("v " + line)
-            if mesh.colors != nil {
-                let c = mesh.color(at:i)
-                try ply.append("\(p.x) \(p.y) \(p.z) \(c[0]) \(c[1]) \(c[2]) \(c[3])\n")
-            } else { try ply.append(line) }
-        }
-        for i in stride(from: 0, to: mesh.faces.count, by: 3) {
-            let a = mesh.faces[i], b = mesh.faces[i+1], c = mesh.faces[i+2]
-            try obj.append("f \(a+1) \(b+1) \(c+1)\n")
-            try ply.append("3 \(a) \(b) \(c)\n")
-            let p = mesh.point(Int(a)), q = mesh.point(Int(b)), r = mesh.point(Int(c))
-            let cross = simd_cross(q-p,r-p)
-            let n = simd_length(cross) > 1e-10 ? simd_normalize(cross) : SIMD3<Float>.zero
-            // Binary STL has no unit field; the agreed convention is mm.
-            for value in [n.x,n.y,n.z,p.x*1000,p.y*1000,p.z*1000,q.x*1000,q.y*1000,q.z*1000,r.x*1000,r.y*1000,r.z*1000] {
-                guard value.isFinite else { throw CocoaError(.fileWriteUnknown) }
-                try stl.append(word: value.bitPattern)
+    enum Format: String, CaseIterable, Identifiable {
+        case ply, obj, stl, usdz
+        var id: String { rawValue }
+        var filename: String { "model." + rawValue }
+        var title: String {
+            switch self {
+            case .ply: return "PLY · 米 · 支持顶点色"
+            case .obj: return "OBJ · 米 · 网格"
+            case .stl: return "STL · 毫米 · 网格"
+            case .usdz: return "USDZ · 米 · 三维预览"
             }
-            try stl.append(Data([0,0]))
         }
-        try obj.finish(); try ply.finish(); try stl.finish()
+    }
+
+    static func write(_ mesh: MeshData, to folder: URL) throws {
+        for format in [Format.obj, .ply, .stl] {
+            _ = try export(mesh, format: format, to: folder)
+        }
+    }
+
+    // Commit only the requested format; a failed/cancelled write leaves the old file intact.
+    static func export(_ mesh: MeshData, format: Format, to folder: URL) throws -> URL {
+        try Task.checkCancellation()
+        guard mesh.isValid else { throw CocoaError(.fileWriteUnknown) }
+        let fm = FileManager.default
+        let url = folder.appendingPathComponent(format.filename)
+        let temp = folder.appendingPathComponent(".export-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: temp) }
+        if format == .usdz {
+            try USDZExporter.write(mesh, to: temp)
+        } else {
+            let writer = try Writer(temp)
+            switch format {
+            case .obj, .ply:
+                let ply = format == .ply
+                if ply {
+                    let rgb = mesh.colors == nil ? "" : "property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar color_samples\n"
+                    try writer.append("ply\nformat ascii 1.0\ncomment units meters\nelement vertex \(mesh.count)\nproperty float x\nproperty float y\nproperty float z\n\(rgb)element face \(mesh.triangles)\nproperty list uchar int vertex_indices\nend_header\n")
+                } else { try writer.append("# LidarStudio / meters\n") }
+                for i in 0..<mesh.count {
+                    if i % 4096 == 0 { try Task.checkCancellation() }
+                    let p = mesh.point(i)
+                    var line = ply ? "" : "v "
+                    line += "\(p.x) \(p.y) \(p.z)"
+                    if ply, let colors = mesh.colors {
+                        let k = 4 * i
+                        line += " \(colors[k]) \(colors[k+1]) \(colors[k+2]) \(colors[k+3])"
+                    }
+                    try writer.append(line + "\n")
+                }
+                for i in stride(from: 0, to: mesh.faces.count, by: 3) {
+                    if i % 12288 == 0 { try Task.checkCancellation() }
+                    let a = mesh.faces[i], b = mesh.faces[i+1], c = mesh.faces[i+2]
+                    try writer.append(ply ? "3 \(a) \(b) \(c)\n" : "f \(a+1) \(b+1) \(c+1)\n")
+                }
+            case .stl:
+                try writer.append(Data(repeating: 0, count: 80))
+                try writer.append(word: UInt32(mesh.triangles))
+                let padding = Data([0, 0])
+                for i in stride(from: 0, to: mesh.faces.count, by: 3) {
+                    if i % 12288 == 0 { try Task.checkCancellation() }
+                    let p = mesh.point(Int(mesh.faces[i]))
+                    let q = mesh.point(Int(mesh.faces[i+1]))
+                    let r = mesh.point(Int(mesh.faces[i+2]))
+                    let cross = simd_cross(q-p,r-p)
+                    let n = simd_length(cross) > 1e-10 ? simd_normalize(cross) : SIMD3<Float>.zero
+                    for vector in [n, p*1000, q*1000, r*1000] {
+                        for axis in 0..<3 {
+                            let value = vector[axis]
+                            guard value.isFinite else { throw CocoaError(.fileWriteUnknown) }
+                            try writer.append(word: value.bitPattern)
+                        }
+                    }
+                    try writer.append(padding)
+                }
+            case .usdz: break
+            }
+            try writer.finish()
+        }
+        try Task.checkCancellation()
+        if fm.fileExists(atPath: url.path) { _ = try fm.replaceItemAt(url, withItemAt: temp) }
+        else { try fm.moveItem(at: temp, to: url) }
+        return url
     }
 }
