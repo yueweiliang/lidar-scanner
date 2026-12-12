@@ -55,6 +55,9 @@ private struct ReviewPanel: View {
     @State private var seed: SIMD3<Float>?
     @State private var radius: Float
     @State private var removeSupport = true
+    @State private var selectingDesk = false
+    @State private var desk: Float?
+    @State private var deskHint = ""
     @State private var gap: Float = 0.004
     @State private var result: Preview?
     @State private var previewError: String?
@@ -83,7 +86,18 @@ private struct ReviewPanel: View {
 
     private func pick(_ point: SIMD3<Float>) {
         guard canPick, !saving else { return }
-        seed = point
+        if selectingDesk, let seed {
+            guard seed.y - point.y >= 0.015 else {
+                deskHint = "请点更低处的空白桌面，或取消后重选物体。"
+                return
+            }
+            desk = point.y
+            removeSupport = true
+            selectingDesk = false
+        } else {
+            desk = nil
+            seed = point
+        }
         mode = .object
         recalculate()
     }
@@ -91,7 +105,7 @@ private struct ReviewPanel: View {
     private func prepare() async {
         let token = request
         let source = draft, selection = mode, r = radius, center = seed
-        let support = removeSupport, tolerance = gap, existing = copy
+        let support = removeSupport, tolerance = gap, existing = copy, manualTable = desk
         let job = Task.detached(priority: .userInitiated) { () -> Preview in
             let model: MeshData
             var report = ""
@@ -105,10 +119,12 @@ private struct ReviewPanel: View {
                 try Task.checkCancellation()
                 if selection == .object {
                     let isolated = try ObjectExtraction.extract(crop, seed: center, radius: r,
-                                                               removeSupport: support, gap: tolerance)
+                                                               removeSupport: support, gap: tolerance,
+                                                               context: source.chunks, manualTable: manualTable)
                     model = isolated.mesh
                     if support {
-                        report = isolated.supportHeight != nil ? "已切除水平支撑面" : "未识别到可靠支撑面"
+                        if manualTable != nil { report = "已按所选桌面切除" }
+                        else { report = isolated.supportHeight != nil ? "已切除水平支撑面" : "未识别到可靠支撑面" }
                     } else { report = "未切除支撑面" }
                     report += " · 移除 \(isolated.removedFaces.formatted()) 个不相连的面"
                 } else {
@@ -152,14 +168,20 @@ private struct ReviewPanel: View {
 
     @ViewBuilder private var options: some View {
         if draft.info.mode == .object {
-            if seed != nil {
+            if seed != nil && !selectingDesk {
                 Picker("保留范围", selection: $mode) {
                     ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented).onChange(of: mode) { _, _ in recalculate() }
             }
             if canPick {
-                Label("旋转模型，轻点目标表面即可提取物体。", systemImage: "hand.tap")
-                    .font(.footnote).foregroundStyle(.mint)
+                if selectingDesk {
+                    Label(deskHint, systemImage: "hand.tap")
+                        .font(.footnote).foregroundStyle(.yellow)
+                    Button("取消选桌面") { selectingDesk = false; mode = .object; recalculate() }
+                } else {
+                    Label("旋转模型，轻点物体侧面即可提取。", systemImage: "hand.tap")
+                        .font(.footnote).foregroundStyle(.mint)
+                }
             } else {
                 HStack {
                     Text("半径")
@@ -168,8 +190,19 @@ private struct ReviewPanel: View {
                     Text(String(format: "%.2f m", radius)).monospacedDigit()
                 }.font(.subheadline)
                 if mode == .object {
-                    Toggle("尝试去掉桌面或地面", isOn: $removeSupport)
-                        .font(.subheadline).onChange(of: removeSupport) { _, _ in recalculate() }
+                    HStack {
+                        Toggle("去掉桌面", isOn: $removeSupport)
+                            .onChange(of: removeSupport) { _, _ in recalculate() }
+                        Button(desk == nil ? "手动点桌面" : "重选桌面") {
+                            selectingDesk = true
+                            deskHint = "点物体旁的空白桌面，保留上方网格。"
+                            mode = .full
+                            recalculate()
+                        }.buttonStyle(.bordered)
+                        if desk != nil {
+                            Button("自动") { desk = nil; removeSupport = true; recalculate() }
+                        }
+                    }.font(.subheadline)
                     HStack {
                         Text("跨越缝隙").font(.subheadline)
                         Picker("缝隙", selection: $gap) {
@@ -188,7 +221,7 @@ private struct ReviewPanel: View {
 
     private var commit: some View {
         Button {
-            guard let result, !saving else { return }
+            guard let result, !saving, !selectingDesk else { return }
             save(result.mesh, mode == .full ? .room : .object) { message in
                 if let message { savingError = message }
                 else if copy { saved = true }
@@ -212,7 +245,7 @@ private struct ReviewPanel: View {
                     Text("误删时切换到半径裁剪，或在“全部”中重新点选。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                commit
+                if !selectingDesk { commit }
             }.padding().navigationTitle(copy ? "提取物体" : "保存前预览").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {

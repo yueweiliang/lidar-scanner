@@ -213,7 +213,13 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var canResume = false
     @Published var saving = false
     @Published var mode: ScanMode = .room
-    @Published var radius: Float = 0.75
+    @Published var radius: Float = 0.75 {
+        didSet { if running && target != nil { requestFocus() } }
+    }
+    private let focusNode = SCNNode()
+    private var focusBusy = false
+    private var focusPending = false
+    @Published private(set) var focusCount: Int?
     @Published var hasTarget = false
     @Published var measuring = false
     @Published var areaMeasuring = false
@@ -253,6 +259,8 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     override init() {
         super.init()
         view.scene = SCNScene()
+        focusNode.categoryBitMask = 1
+        view.scene.rootNode.addChildNode(focusNode)
         view.session.delegate = self
         view.session.delegateQueue = .main
         view.automaticallyUpdatesLighting = true
@@ -270,6 +278,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         nodes.values.forEach { $0.removeFromParentNode() }
         markers.forEach { $0.removeFromParentNode() }
         nodes.removeAll(); meshes.removeAll(); markers.removeAll()
+        resetFocus()
         target = nil; hasTarget = false; measuring = false; measureStart = nil; measurement = ""
         vertices = 0; triangles = 0
         areaPoints.removeAll(); areaPointCount = 0; areaMeasuring = false
@@ -277,7 +286,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         let config = ARWorldTrackingConfiguration()
         config.sceneReconstruction = .mesh
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { config.frameSemantics.insert(.sceneDepth) }
-        config.planeDetection = [.horizontal, .vertical]
+        if mode == .room { config.planeDetection = [.horizontal, .vertical] }
         view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
         running = true
         hasDraft = true
@@ -305,6 +314,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         canResume = false
         tracking = "正在恢复追踪"
         running = true
+        requestFocus()
         view.session.run(config, options: [])
         status = "保持在原扫描区域，等待追踪恢复"
     }
@@ -324,7 +334,48 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     }
     func toggleMesh() {
         showMesh.toggle()
-        nodes.values.forEach { $0.isHidden = !showMesh }
+        applyMeshVisibility()
+    }
+    private func applyMeshVisibility() {
+        let focused = mode == .object && target != nil
+        nodes.values.forEach { $0.isHidden = !showMesh || focused }
+        focusNode.isHidden = !showMesh || !focused
+    }
+    private func resetFocus() {
+        focusPending = false
+        focusCount = nil
+        focusNode.geometry = nil
+    }
+    func reselectObject() {
+        guard mode == .object, running else { return }
+        clearMeasurement()
+        target = nil
+        hasTarget = false
+        showMesh = true
+        resetFocus()
+        applyMeshVisibility()
+        status = "轻点物体侧面的网格，避开桌面"
+    }
+    private func requestFocus() {
+        guard running, let center = target, mode == .object else { return }
+        guard !focusBusy else { focusPending = true; return }
+        focusBusy = true
+        focusPending = false
+        let generation = captureGeneration, r = radius
+        let chunks = Array(meshes.values)
+        meshQueue.async {
+            let focus = ObjectFocus.overlay(chunks, center: center, radius: r)
+            let count = focus.triangles
+            let geometry = count == 0 ? nil : focus.geometry(wire: true)
+            DispatchQueue.main.async {
+                self.focusBusy = false
+                if self.captureGeneration == generation && self.target == center && self.radius == r {
+                    self.focusNode.geometry = geometry
+                    self.focusCount = count
+                }
+                if self.focusPending { self.requestFocus() }
+            }
+        }
     }
     func setMeasurement(area: Bool) {
         advancedMeasure = nil
@@ -355,6 +406,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     func discard() {
         guard !saving, !restoring else { return }
         stop()
+        resetFocus()
         reviewAfterBatch = false
         recoveryFailed = false
         hasDraft = false
@@ -381,6 +433,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         if processing { for a in anchors { removedDuringProcessing.insert(a.identifier) } }
         for a in anchors { lastMeshUpdate.removeValue(forKey: a.identifier); meshes.removeValue(forKey: a.identifier); nodes.removeValue(forKey: a.identifier)?.removeFromParentNode() }
         updateCounts()
+        requestFocus()
     }
     func session(_ session: ARSession, didFailWithError error: Error) {
         guard hasDraft else { return }
@@ -429,13 +482,14 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
                     let node = self.nodes[id] ?? SCNNode()
                     node.geometry = geometry
                     node.categoryBitMask = 1
-                    node.isHidden = !self.showMesh
+                    node.isHidden = !self.showMesh || self.target != nil
                     if self.nodes[id] == nil {
                         self.view.scene.rootNode.addChildNode(node)
                         self.nodes[id] = node
                     }
                 }
                 self.updateCounts()
+                self.requestFocus()
                 if self.triangles > 800_000 {
                     self.canResume = false
                     if self.running { self.pause(resumable: false) }
@@ -455,6 +509,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         if let hit = view.hitTest(p, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue, .categoryBitMask: 1]).first {
             return SIMD3(hit.worldCoordinates.x, hit.worldCoordinates.y, hit.worldCoordinates.z)
         }
+        guard measuring || mode != .object else { return nil }
         guard let query = view.raycastQuery(from: p, allowing: .estimatedPlane, alignment: .any),
               let hit = view.session.raycast(query).first else { return nil }
         let t = hit.worldTransform.columns.3
@@ -477,7 +532,16 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         view.scene.rootNode.addChildNode(n); markers.append(n)
     }
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
-        guard running, let p = worldPoint(gesture.location(in: view)) else { return }
+        guard running else { return }
+        if !measuring && mode == .object && hasTarget { return }
+        if !measuring && mode == .object && !showMesh {
+            showMesh = true
+            applyMeshVisibility()
+        }
+        guard let p = worldPoint(gesture.location(in: view)) else {
+            status = "这里还没有表面网格，请从侧面补扫后再点"
+            return
+        }
         if measuring {
             if advancedMeasure == "angle" {
                 if areaPoints.count == 3 {
@@ -519,9 +583,11 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
             }
         } else if mode == .object {
             target = p; hasTarget = true
+            applyMeshVisibility()
+            requestFocus()
             markers.forEach { $0.removeFromParentNode() }; markers.removeAll()
             marker(p, color: .systemTeal)
-            status = "围绕物体缓慢移动，预览时可自动提取"
+            status = "已锁定选点，只显示半径内网格。预览时可切除桌面"
         }
     }
     private func snapshot() -> ScanDraft {
@@ -787,17 +853,32 @@ struct ScanPage: View {
                     }.font(.caption.monospaced()).padding(12)
                     if scanner.running { Text(scanner.tracking).font(.caption).padding(7).background(.black.opacity(0.65), in: Capsule()) }
                     Spacer()
+                    if scanner.running && scanner.hasTarget && !scanner.measuring {
+                        HStack {
+                            if let count = scanner.focusCount {
+                                Text(count == 0 ? "范围内无完整面，请补扫或调大半径" : "范围内 " + count.formatted() + " 面")
+                                    .font(.caption.monospacedDigit())
+                            } else { Text("更新范围…").font(.caption) }
+                            Button("重选") { scanner.reselectObject() }.buttonStyle(.bordered)
+                        }.padding(6).background(.black.opacity(0.7), in: Capsule())
+                    }
                     if scanner.areaMeasuring && scanner.areaPointCount >= 3 { Button("闭合并计算面积") { scanner.finishArea() }.buttonStyle(.borderedProminent).tint(.yellow) }
                     if !scanner.measurement.isEmpty { Text(scanner.measurement).font(.title.bold()).padding(12).background(.ultraThinMaterial, in: Capsule()) }
                 }
             }.clipShape(RoundedRectangle(cornerRadius: 22)).overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.12))).padding(.horizontal, 14)
             if scanner.mode == .object {
-                HStack { Text("裁剪半径").font(.caption); Slider(value: $scanner.radius, in: 0.15...2.0); Text(String(format: "%.2f m", scanner.radius)).font(.caption.monospaced()) }.padding(.horizontal, 18)
+                HStack {
+                    Button("桌面小物") { scanner.radius = 0.18 }
+                        .font(.caption).buttonStyle(.bordered)
+                    Slider(value: $scanner.radius, in: 0.15...2.0, step: 0.01)
+                        .accessibilityLabel("裁剪半径")
+                    Text(String(format: "%.2f m", scanner.radius)).font(.caption.monospaced())
+                }.padding(.horizontal, 18)
             }
             HStack {
-                VStack(alignment: .leading) { Text("顶点").font(.caption).foregroundStyle(.secondary); Text(scanner.vertices.formatted()).font(.headline.monospacedDigit()) }
+                VStack(alignment: .leading) { Text(scanner.hasTarget ? "总顶点" : "顶点").font(.caption).foregroundStyle(.secondary); Text(scanner.vertices.formatted()).font(.headline.monospacedDigit()) }
                 Spacer()
-                VStack(alignment: .leading) { Text("三角面").font(.caption).foregroundStyle(.secondary); Text(scanner.triangles.formatted()).font(.headline.monospacedDigit()) }
+                VStack(alignment: .leading) { Text(scanner.hasTarget ? "总三角面" : "三角面").font(.caption).foregroundStyle(.secondary); Text(scanner.triangles.formatted()).font(.headline.monospacedDigit()) }
                 Spacer()
                 if scanner.running {
                     Menu {
