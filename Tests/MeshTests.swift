@@ -32,6 +32,15 @@ final class MeshTests: XCTestCase {
         XCTAssertEqual(result.triangles, 1)
         XCTAssertTrue(result.isValid)
     }
+    func testAdvancedMeasurements() throws {
+        let x = SIMD3<Float>(1,0,0)
+        let y = SIMD3<Float>(0,1,0)
+        XCTAssertEqual(try XCTUnwrap(MeshMeasurement.angle(x,.zero,y)),90,accuracy:0.001)
+        XCTAssertEqual(try XCTUnwrap(MeshMeasurement.angle(x,.zero,-x)),180,accuracy:0.001)
+        XCTAssertEqual(try XCTUnwrap(MeshMeasurement.angle(x,.zero,x)),0,accuracy:0.001)
+        XCTAssertNil(MeshMeasurement.angle(.zero,.zero,x))
+        XCTAssertEqual(MeshMeasurement.height(SIMD3<Float>(2,3,4),SIMD3<Float>(9,1,0)),2)
+    }
     func testPlanarArea() {
         let square: [SIMD3<Float>] = [.zero, SIMD3<Float>(2,0,0), SIMD3<Float>(2,3,0), SIMD3<Float>(0,3,0)]
         XCTAssertEqual(MeshData.polygonArea(square), 6, accuracy: 0.00001)

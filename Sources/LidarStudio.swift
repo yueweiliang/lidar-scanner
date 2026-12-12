@@ -235,6 +235,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     private var target: SIMD3<Float>?
     private var markers: [SCNNode] = []
     private var measureStart: SIMD3<Float>?
+    private var advancedMeasure: String? = nil
     private var lastStats = Date.distantPast
     private let meshQueue = DispatchQueue(label: "studio.mesh.processing", qos: .userInitiated)
     @Published private(set) var processing = false
@@ -326,10 +327,16 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         nodes.values.forEach { $0.isHidden = !showMesh }
     }
     func setMeasurement(area: Bool) {
+        advancedMeasure = nil
         measuring = true; areaMeasuring = area
         measureStart = nil; areaPoints.removeAll(); areaPointCount = 0
         markers.forEach { $0.removeFromParentNode() }; markers.removeAll()
         measurement = ""; status = area ? "沿同一平面边界依次点击至少三点" : "点击第一个测量点"
+    }
+    func setAdvancedMeasurement(angle: Bool) {
+        setMeasurement(area: false)
+        advancedMeasure = angle ? "angle" : "height"
+        status = angle ? "依次点击端点、角顶点、另一端点" : "点击高度起点"
     }
     func finishArea() {
         guard areaMeasuring, areaPoints.count >= 3 else { return }
@@ -339,6 +346,7 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
         status = "面积为近似平面投影值，非专业测绘结果"
     }
     func clearMeasurement() {
+        advancedMeasure = nil
         measuring = false; areaMeasuring = false; areaPoints.removeAll(); areaPointCount = 0
         measureStart = nil; measurement = ""
         markers.forEach { $0.removeFromParentNode() }; markers.removeAll()
@@ -471,6 +479,23 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
         guard running, let p = worldPoint(gesture.location(in: view)) else { return }
         if measuring {
+            if advancedMeasure == "angle" {
+                if areaPoints.count == 3 {
+                    areaPoints.removeAll()
+                    markers.forEach { $0.removeFromParentNode() }; markers.removeAll()
+                    measurement = ""
+                }
+                if let last = areaPoints.last { line(last,p) }
+                marker(p,color:.systemYellow)
+                areaPoints.append(p)
+                if areaPoints.count == 3 {
+                    if let degrees = MeshMeasurement.angle(areaPoints[0],areaPoints[1],areaPoints[2]) {
+                        measurement = String(format:"%.1f°",degrees)
+                        status = "角度测量完成；点击重新测量"
+                    } else { status = "测量点过近，请重新选点" }
+                } else { status = areaPoints.count == 1 ? "点击角顶点" : "点击另一端点" }
+                return
+            }
             if areaMeasuring {
                 if let last = areaPoints.last { line(last,p) }
                 areaPoints.append(p); areaPointCount = areaPoints.count
@@ -480,7 +505,12 @@ final class Scanner: NSObject, ObservableObject, ARSessionDelegate {
             }
             if let a = measureStart {
                 marker(p, color: .systemYellow); line(a,p)
-                measurement = String(format: "%.2f m", simd_distance(a, p)); measureStart = nil
+                if advancedMeasure == "height" {
+                    measurement = String(format: "高差 %.2f m", MeshMeasurement.height(a,p))
+                } else {
+                    measurement = String(format: "%.2f m", simd_distance(a,p))
+                }
+                measureStart = nil
                 status = "测量完成；点击可重新测量"
             } else {
                 markers.forEach { $0.removeFromParentNode() }; markers.removeAll()
@@ -773,6 +803,8 @@ struct ScanPage: View {
                     Menu {
                         Button("两点测距") { scanner.setMeasurement(area: false) }
                         Button("多点平面面积") { scanner.setMeasurement(area: true) }
+                        Button("三点角度") { scanner.setAdvancedMeasurement(angle: true) }
+                        Button("垂直高差") { scanner.setAdvancedMeasurement(angle: false) }
                         Button("清除测量") { scanner.clearMeasurement() }
                     } label: { Label(scanner.measuring ? "测量中" : "测量", systemImage: "ruler") }.buttonStyle(.bordered).tint(scanner.measuring ? .yellow : .mint)
                 }
