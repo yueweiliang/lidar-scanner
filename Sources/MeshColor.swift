@@ -41,6 +41,24 @@ enum MeshColor {
         return SIMD3(byte(r),byte(g),byte(b))
     }
 
+    // Mesh winding may vary; reject grazing angles using the absolute cosine.
+    static func acceptsView(normal: SIMD3<Float>, towardCamera: SIMD3<Float>) -> Bool {
+        let n = simd_length(normal), v = simd_length(towardCamera)
+        guard n.isFinite, v.isFinite, n > 1e-8, v > 1e-6 else { return false }
+        let cosine = abs(simd_dot(normal / n, towardCamera / v))
+        return cosine.isFinite && cosine >= 0.5
+    }
+    static func vertexNormals(_ mesh: MeshData) -> [SIMD3<Float>] {
+        var normals = Array(repeating: SIMD3<Float>.zero, count: mesh.count)
+        for i in stride(from: 0, to: mesh.triangles * 3, by: 3) {
+            let a = Int(mesh.faces[i]), b = Int(mesh.faces[i+1]), c = Int(mesh.faces[i+2])
+            guard a < mesh.count, b < mesh.count, c < mesh.count else { continue }
+            let n = simd_cross(mesh.point(b)-mesh.point(a), mesh.point(c)-mesh.point(a))
+            normals[a] += n; normals[b] += n; normals[c] += n
+        }
+        return normals
+    }
+
     /// Projects each mesh vertex into the actual native camera image and rejects
     /// samples without matching medium/high-confidence LiDAR depth.
     /// A prior sample is retained only if that indexed world vertex remains close.
@@ -79,12 +97,18 @@ enum MeshColor {
         let sy = Float(height)/Float(frame.camera.imageResolution.height)
         let matrix = CVBufferCopyAttachment(image, kCVImageBufferYCbCrMatrixKey, nil)
         let bt709 = matrix.map { CFEqual($0, kCVImageBufferYCbCrMatrix_ITU_R_709_2) } ?? false
+        let normals = vertexNormals(mesh)
+        let camera = frame.camera.transform.columns.3
+        let cameraPosition = SIMD3<Float>(camera.x, camera.y, camera.z)
         var colors = [UInt8](); colors.reserveCapacity(mesh.count*4)
         for i in 0..<mesh.count {
             let p = mesh.point(i)
             var prior = missing
             if let previous, i < previous.count, simd_distance(p, previous.point(i)) <= 0.015 {
                 prior = previous.color(at: i)
+            }
+            guard acceptsView(normal: normals[i], towardCamera: cameraPosition - p) else {
+                colors += prior; continue
             }
             let q = worldToCamera * SIMD4<Float>(p.x,p.y,p.z,1)
             let z = -q.z

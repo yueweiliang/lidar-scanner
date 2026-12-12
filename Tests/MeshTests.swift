@@ -113,6 +113,17 @@ final class MeshTests: XCTestCase {
         let invalid = MeshCropBox(lower: SIMD3<Float>(1,1,1), upper: .zero)
         XCTAssertThrowsError(try invalid.clip(mesh))
     }
+    func testColorViewAngle() {
+        let n = SIMD3<Float>(0,0,1)
+        XCTAssertTrue(MeshColor.acceptsView(normal: n, towardCamera: n))
+        XCTAssertTrue(MeshColor.acceptsView(normal: -n, towardCamera: n))
+        XCTAssertFalse(MeshColor.acceptsView(normal: n, towardCamera: SIMD3<Float>(1,0,0.1)))
+        XCTAssertFalse(MeshColor.acceptsView(normal: .zero, towardCamera: n))
+        XCTAssertFalse(MeshColor.acceptsView(normal: n, towardCamera: .zero))
+        XCTAssertFalse(MeshColor.acceptsView(normal: n, towardCamera: SIMD3<Float>(.nan,0,1)))
+        let normals = MeshColor.vertexNormals(triangle())
+        XCTAssertEqual(normals, Array(repeating: SIMD3<Float>(0,0,6), count: 3))
+    }
     func testColorArchiveAndCrop() throws {
         var mesh = triangle()
         mesh.colors = [255,0,0,2, 0,255,0,3, 0,0,255,4]
